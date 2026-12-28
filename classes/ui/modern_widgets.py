@@ -1,6 +1,7 @@
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
+    QPoint,
     QPointF,
     QPropertyAnimation,
     QRectF,
@@ -14,6 +15,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QFrame,
@@ -108,9 +110,7 @@ class HoverAnimatedButton(QPushButton):
         self._text_opacity = max(0.0, min(1.0, float(value)))
         self.update()
 
-    textOpacity = pyqtProperty(
-        float, fget=_get_text_opacity, fset=_set_text_opacity
-    )
+    textOpacity = pyqtProperty(float, fget=_get_text_opacity, fset=_set_text_opacity)
 
     def set_collapsed(self, collapsed: bool, tooltip: str = "", animate: bool = True):
         """
@@ -271,8 +271,12 @@ class HoverAnimatedButton(QPushButton):
             txt_col.setAlpha(round(txt_col.alpha() * self._text_opacity))
             painter.setPen(txt_col)
             painter.save()
-            painter.setClipRect(QRectF(text_x, 0, self.width() - text_x - 8, self.height()))
-            text_rect = QRectF(text_x, 0, max(120, self.width() - text_x - 8), self.height())
+            painter.setClipRect(
+                QRectF(text_x, 0, self.width() - text_x - 8, self.height())
+            )
+            text_rect = QRectF(
+                text_x, 0, max(120, self.width() - text_x - 8), self.height()
+            )
             painter.drawText(
                 text_rect,
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -362,9 +366,7 @@ class SmoothSlider(QSlider):
     def _value_from_x(self, x: float) -> int:
         span = max(1, round(self.width() - 2 * self._PAD))
         pos = max(0, min(span, round(x - self._PAD)))
-        return QStyle.sliderValueFromPosition(
-            self.minimum(), self.maximum(), pos, span
-        )
+        return QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), pos, span)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
@@ -540,11 +542,12 @@ class ToggleSwitch(QCheckBox):
         return self.rect().contains(pos)
 
     def enterEvent(self, event):
-        self._hover_anim.stop()
-        self._hover_anim.setDuration(120)
-        self._hover_anim.setStartValue(self._hover_progress)
-        self._hover_anim.setEndValue(1.0)
-        self._hover_anim.start()
+        if self.isEnabled():
+            self._hover_anim.stop()
+            self._hover_anim.setDuration(120)
+            self._hover_anim.setStartValue(self._hover_progress)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -564,6 +567,8 @@ class ToggleSwitch(QCheckBox):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.42)
 
         y_off = (self.height() - self._track_h) / 2.0
         track_rect = QRectF(1.0, y_off, self._track_w, self._track_h)
@@ -741,6 +746,7 @@ class FadeEnabledGroup(QWidget):
         self._value_badges: list[QLabel] = []
         self._sliders: list[SmoothSlider] = []
         self._buttons: list[HoverAnimatedButton] = []
+        self._rows: dict[QWidget, QWidget] = {}
 
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -794,8 +800,46 @@ class FadeEnabledGroup(QWidget):
         if isinstance(control, SmoothSlider):
             self._sliders.append(control)
 
+        for btn in control.findChildren(HoverAnimatedButton):
+            self._buttons.append(btn)
+        if isinstance(control, HoverAnimatedButton):
+            self._buttons.append(control)
+
         self._layout.addWidget(row)
+        self._rows[control] = row
         return row
+
+    def add_toggle_row(
+        self, title: str, switch: ToggleSwitch, subtitle: str = ""
+    ) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(12)
+
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(1)
+        lbl = QLabel(title)
+        lbl.setObjectName("FieldLabel")
+        left.addWidget(lbl)
+        if subtitle:
+            sub = QLabel(subtitle)
+            sub.setObjectName("FieldHint")
+            sub.setWordWrap(True)
+            left.addWidget(sub)
+
+        layout.addLayout(left, 1)
+        layout.addWidget(switch, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._field_labels.append(lbl)
+        self._layout.addWidget(row)
+        self._rows[switch] = row
+        return row
+
+    def set_row_visible(self, control: QWidget, visible: bool):
+        row = self._rows.get(control)
+        if row is not None:
+            row.setVisible(visible)
 
     def add_custom_widget(self, widget: QWidget):
         if isinstance(widget, HoverAnimatedButton):
@@ -1033,7 +1077,9 @@ class SmoothVUMeter(QWidget):
             peak_col = (
                 QColor("#EF4444")
                 if self._peak_value > 0.85
-                else (QColor("#F59E0B") if self._peak_value > 0.65 else QColor("#2ECC71"))
+                else (
+                    QColor("#F59E0B") if self._peak_value > 0.65 else QColor("#2ECC71")
+                )
             )
             peak_col.setAlpha(200)
             painter.setBrush(peak_col)
@@ -1153,6 +1199,12 @@ class ModernComboBox(QComboBox):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # Desativa o efeito legado de rolagem de combobox do Windows para que
+        # nosso fade-in/fade-out de opacidade seja exibido sem conflito
+        app = QApplication.instance()
+        if app is not None:
+            app.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
+
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setItemDelegate(QStyledItemDelegate(self))
         # Evita que nomes longos de microfone/câmera estourem a largura dos cards
@@ -1169,12 +1221,22 @@ class ModernComboBox(QComboBox):
         self._hovered = False
         self._popup_anim: QPropertyAnimation | None = None
         self._hiding_popup = False
+        self._allow_instant_hide = False
+        self._configured_popup = None
         self._configure_popup()
+
+    def _get_popup_container(self):
+        view = self.view()
+        return view.parentWidget() if view is not None else None
 
     def _configure_popup(self):
         view = self.view()
         if view is None:
             return
+        container = view.parentWidget()
+        if container is not None and container is self._configured_popup:
+            return
+
         view.setObjectName("ComboPopupView")
         view.setFrameShape(QFrame.Shape.NoFrame)
         view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -1213,7 +1275,6 @@ class ModernComboBox(QComboBox):
         if viewport is not None:
             viewport.setStyleSheet("background-color: transparent;")
 
-        container = view.parentWidget()
         if container is not None:
             container.setObjectName("ComboPopupContainer")
             if isinstance(container, QFrame):
@@ -1227,57 +1288,116 @@ class ModernComboBox(QComboBox):
             container.setStyleSheet(
                 "QFrame#ComboPopupContainer { background-color: transparent; border: none; }"
             )
+            container.installEventFilter(self)
+            self._configured_popup = container
 
     def showPopup(self):
         self._hiding_popup = False
+        self._allow_instant_hide = False
         if self._popup_anim is not None:
             self._popup_anim.stop()
+            self._popup_anim = None
 
         self._configure_popup()
-        view = self.view()
-        popup = view.parentWidget() if view is not None else None
+        popup = self._get_popup_container()
+        start_op = 0.0
         if popup is not None:
-            popup.setWindowOpacity(0.0)
+            popup.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            if popup.isVisible():
+                start_op = float(popup.windowOpacity())
+            popup.setWindowOpacity(start_op)
 
         super().showPopup()
 
         if popup is not None:
-            popup.move(popup.x(), popup.y() + 4)
+            combo_top_y = self.mapToGlobal(QPoint(0, 0)).y()
+            offset_y = 4 if popup.y() >= combo_top_y else -4
+            popup.move(popup.x(), popup.y() + offset_y)
             anim = QPropertyAnimation(popup, b"windowOpacity", self)
-            anim.setDuration(130)
-            anim.setStartValue(0.0)
+            anim.setDuration(140)
+            anim.setStartValue(start_op)
             anim.setEndValue(1.0)
             anim.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._popup_anim = anim
             anim.start()
 
-    def hidePopup(self):
-        view = self.view()
-        popup = view.parentWidget() if view is not None else None
-        if popup is None or not popup.isVisible() or self._hiding_popup:
-            super().hidePopup()
+    def _start_fade_out(self):
+        popup = self._get_popup_container()
+        if popup is None or not popup.isVisible():
+            self._allow_instant_hide = True
+            try:
+                super().hidePopup()
+            finally:
+                self._allow_instant_hide = False
+            return
+
+        if self._hiding_popup:
             return
 
         self._hiding_popup = True
         if self._popup_anim is not None:
             self._popup_anim.stop()
+            self._popup_anim = None
 
+        popup.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         anim = QPropertyAnimation(popup, b"windowOpacity", self)
-        anim.setDuration(95)
-        anim.setStartValue(popup.windowOpacity())
+        anim.setDuration(110)
+        anim.setStartValue(float(popup.windowOpacity()))
         anim.setEndValue(0.0)
         anim.setEasingCurve(QEasingCurve.Type.InCubic)
         anim.finished.connect(self._finish_hide_popup)
         self._popup_anim = anim
         anim.start()
 
+    def hidePopup(self):
+        if self._allow_instant_hide:
+            super().hidePopup()
+            return
+        self._start_fade_out()
+
     def _finish_hide_popup(self):
         self._hiding_popup = False
-        super().hidePopup()
-        view = self.view()
-        popup = view.parentWidget() if view is not None else None
+        self._popup_anim = None
+        self._allow_instant_hide = True
+        popup = self._get_popup_container()
+        try:
+            super().hidePopup()
+            if popup is not None and popup.isVisible():
+                popup.hide()
+        finally:
+            self._allow_instant_hide = False
         if popup is not None:
+            popup.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
             popup.setWindowOpacity(1.0)
+
+    def eventFilter(self, obj, event):
+        if (
+            obj is self._configured_popup
+            and event.type() == QEvent.Type.Close
+            and not self._allow_instant_hide
+            and obj.isVisible()
+        ):
+            event.ignore()
+            self._start_fade_out()
+            return True
+        return super().eventFilter(obj, event)
+
+    def hideEvent(self, event):
+        popup = self._get_popup_container()
+        if popup is not None and popup.isVisible():
+            if self._popup_anim is not None:
+                self._popup_anim.stop()
+                self._popup_anim = None
+            self._hiding_popup = False
+            self._allow_instant_hide = True
+            try:
+                super().hidePopup()
+                popup.hide()
+            finally:
+                self._allow_instant_hide = False
+            popup.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            popup.setWindowOpacity(1.0)
+        super().hideEvent(event)
 
     def enterEvent(self, event):
         self._hovered = True
@@ -1374,9 +1494,7 @@ class SmoothScrollArea(QScrollArea):
             and self._scroll_anim.state() == QPropertyAnimation.State.Running
         )
         base_y = (
-            self._target_y
-            if (running and self._target_y is not None)
-            else vbar.value()
+            self._target_y if (running and self._target_y is not None) else vbar.value()
         )
         delta_px = round((angle_dy / 120.0) * self._step_px)
         new_target = max(vbar.minimum(), min(vbar.maximum(), base_y - delta_px))
@@ -1415,9 +1533,7 @@ class LivePreviewWidget(QWidget):
         super().__init__(parent)
         self.setMinimumSize(min(width, 260), min(height, 220))
         self.resize(width, height)
-        self.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
 
         self._hide_toolbar = False
@@ -1506,6 +1622,7 @@ class LivePreviewWidget(QWidget):
             and self._crossfade_progress < 1.0
             and pixmap is not None
             and not pixmap.isNull()
+            and self._crossfade_from.size() == pixmap.size()
         ):
             display = blend_pixmaps(
                 self._crossfade_from, pixmap, self._crossfade_progress

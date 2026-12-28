@@ -16,6 +16,7 @@ class SystemTrayIcon(QSystemTrayIcon):
     toggle_avatar_requested = pyqtSignal()
     toggle_mic_requested = pyqtSignal()
     toggle_click_through_requested = pyqtSignal()
+    close_widgets_requested = pyqtSignal()
 
     def __init__(self, icon_path, parent=None):
         """
@@ -39,8 +40,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.toggle_avatar_action = self._menu.addAction("Alternar Modo Avatar")
         self.toggle_mic_action = self._menu.addAction("Mutar / Desmutar Microfone")
         self.toggle_click_through_action = self._menu.addAction(
-            "Travar Posição (Click-Through)"
+            "Travar Posição (Alt+L)"
         )
+        self.close_widgets_action = self._menu.addAction("Fechar Câmera(s)")
         self._menu.addSeparator()
         self.quit_action = self._menu.addAction("Sair")
 
@@ -60,6 +62,10 @@ class SystemTrayIcon(QSystemTrayIcon):
             self.toggle_click_through_action.triggered.connect(
                 self.toggle_click_through_requested.emit
             )
+        if self.close_widgets_action is not None:
+            self.close_widgets_action.triggered.connect(
+                self.close_widgets_requested.emit
+            )
         if self.quit_action is not None:
             self.quit_action.triggered.connect(self.quit_requested.emit)
 
@@ -67,6 +73,35 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         # Um clique simples no ícone também restaura o Setup
         self.activated.connect(self._on_activated)
+
+    def set_click_through_state(self, locked: bool, hotkey_display: str = ""):
+        """Atualiza o rótulo da ação na bandeja conforme o estado de travamento."""
+        if self.toggle_click_through_action is None:
+            return
+        suffix = f" ({hotkey_display})" if hotkey_display else " (Click-Through)"
+        prefix = "Destravar Posição" if locked else "Travar Posição"
+        self.toggle_click_through_action.setText(f"{prefix}{suffix}")
+
+    def notify_click_through(self, enabled: bool, hotkey_display: str = ""):
+        """Exibe aviso nativo explicando como sair do modo Click-Through."""
+        if not enabled:
+            return
+        if hotkey_display:
+            body = (
+                f"Cliques agora atravessam a câmera.\n"
+                f"Pressione {hotkey_display} ou use o ícone na bandeja para destravar."
+            )
+        else:
+            body = (
+                "Cliques agora atravessam a câmera.\n"
+                "Use o ícone na bandeja do sistema ou o Setup para destravar."
+            )
+        self.showMessage(
+            "PiP Cam — Modo Click-Through ativado",
+            body,
+            QSystemTrayIcon.MessageIcon.Information,
+            4500,
+        )
 
     def _on_activated(self, reason):
         """Restaura o Setup quando o usuário clica uma vez (Trigger) no ícone."""

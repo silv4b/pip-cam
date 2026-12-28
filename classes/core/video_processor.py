@@ -4,7 +4,15 @@ from functools import lru_cache
 import cv2
 import numpy as np
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import (
+    QColor,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTransform,
+)
 
 SUPPORTED_MODES = [
     "Círculo",
@@ -253,10 +261,10 @@ def create_masked_pixmap(
     return out_pixmap
 
 
-def process_avatar(pixmap, zoom, pan_x, pan_y, target_w, target_h):
+def process_avatar(pixmap, zoom, pan_x, pan_y, target_w, target_h, mirror=False):
     """
-    Aplica zoom e alinhamento (pan) em um QPixmap de avatar, retornando um QImage
-    nas dimensões exatas (target_w x target_h).
+    Aplica zoom, alinhamento (pan) e espelhamento horizontal opcional em um QPixmap
+    de avatar, retornando um QImage nas dimensões exatas (target_w x target_h).
     """
     if pixmap is None or pixmap.isNull():
         return None
@@ -301,13 +309,18 @@ def process_avatar(pixmap, zoom, pan_x, pan_y, target_w, target_h):
         offset = int(max_offset * max(0.0, min(1.0, pan_y / 100.0)))
         region = region.copy(0, offset, w_f, crop_h)
 
-    # Passo 3: Redimensiona para o tamanho final
+    # Passo 3: Redimensiona para o tamanho final e espelha se solicitado
     result = region.scaled(
         target_w,
         target_h,
         Qt.AspectRatioMode.IgnoreAspectRatio,
         Qt.TransformationMode.SmoothTransformation,
     )
+    if mirror:
+        result = result.transformed(
+            QTransform().scale(-1, 1),
+            Qt.TransformationMode.SmoothTransformation,
+        )
     return result.toImage()
 
 

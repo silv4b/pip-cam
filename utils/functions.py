@@ -48,7 +48,9 @@ def _migrate_local_base_dir():
         try:
             os.makedirs(os.path.dirname(BASE_DIR), exist_ok=True)
             shutil.move(local_base_dir, BASE_DIR)
-            logger.info("Migrado diretório de configuração: %s -> %s", local_base_dir, BASE_DIR)
+            logger.info(
+                "Migrado diretório de configuração: %s -> %s", local_base_dir, BASE_DIR
+            )
         except Exception as e:  # noqa: BLE001
             logger.warning("Erro ao migrar diretório local para AppData: %s", e)
 
@@ -88,7 +90,9 @@ def _migrate_old_files():
 
             escaped_avatar_dir = AVATAR_DIR.replace("\\", "\\\\")
             new_content = content.replace('"avatar/', f'"{escaped_avatar_dir}/')
-            new_content = new_content.replace("\\\\avatar\\\\", f"{escaped_avatar_dir}\\\\")
+            new_content = new_content.replace(
+                "\\\\avatar\\\\", f"{escaped_avatar_dir}\\\\"
+            )
 
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 f.write(new_content)
@@ -137,6 +141,14 @@ DEFAULT_CONFIGS = {
     "avatar_zoom": 100,
     "avatar_pan_x": 50,
     "avatar_pan_y": 50,
+    "avatar_mirror": False,
+    "avatar_mode": "",
+    "avatar_size": 300,
+    "avatar_border_mode": "",
+    "avatar_border_color": "",
+    "avatars": [],
+    "selected_avatar_id": "",
+    "sync_avatar_to_active_widget": True,
     "multi_cam_mode": False,
     "hide_toolbar": False,
     "hide_launcher_on_start": True,

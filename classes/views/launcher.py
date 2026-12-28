@@ -30,7 +30,21 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import utils.functions as uf
 from classes.core.audio_analyzer import AudioAnalyzer, SharedAudioManager
+from classes.core.avatar_manager import (
+    AVATAR_BORDER_MODE_AUDIO,
+    AVATAR_BORDER_MODE_DEFAULT,
+    AVATAR_BORDER_MODE_SOLID,
+    AVATAR_BORDER_MODE_UI_OPTIONS,
+    AVATAR_MODE_DEFAULT,
+    AVATAR_MODE_UI_OPTIONS,
+    AvatarManager,
+    avatar_mode_to_ui_label,
+    border_mode_to_ui_label,
+    ui_label_to_avatar_mode,
+    ui_label_to_border_mode,
+)
 from classes.core.camera_worker import CameraWorker
 from classes.core.config_manager import ConfigManager
 from classes.core.device_manager import DeviceManager
@@ -43,6 +57,7 @@ from classes.core.video_processor import (
     min_base_size_for_mode,
     process_avatar,
 )
+from classes.ui.avatar_widgets import AvatarGalleryWidget
 from classes.ui.filter_dialogs import FilterDialog
 from classes.ui.hotkey_dialog import HotkeyDialog
 from classes.ui.icons import get_icon, get_svg_pixmap
@@ -76,6 +91,7 @@ from utils.functions import (
     AVATAR_DIR,
     BASE_DIR,
     DEFAULT_HOTKEYS,
+    IS_WINDOWS,
     block_signals,
     get_valid_window_pos,
     resource_path,
@@ -83,6 +99,7 @@ from utils.functions import (
 from utils.logger import get_logger
 
 logger = get_logger("launcher")
+_INITIAL_AVATAR_DIR = AVATAR_DIR
 
 
 class Launcher(QWidget):
@@ -98,6 +115,11 @@ class Launcher(QWidget):
     SIDEBAR_EXPANDED_W = 216
     SIDEBAR_COLLAPSED_W = 68
 
+    PAGE_CAMERA = 0
+    PAGE_AVATARS = 1
+    PAGE_APPEARANCE = 2
+    PAGE_AUDIO_SYSTEM = 3
+
     def __init__(self):
         super().__init__()
         self.setObjectName("LauncherWindow")
@@ -106,7 +128,10 @@ class Launcher(QWidget):
         # ==========================================
         # Configuração da Janela (Responsiva + Dark Titlebar)
         # ==========================================
-        logo_path = resource_path("assets/pipcam_icon.ico")
+        icon_asset = (
+            "assets/pipcam_icon.ico" if IS_WINDOWS else "assets/pipcam_icon.png"
+        )
+        logo_path = resource_path(icon_asset)
         self.setWindowIcon(QIcon(logo_path))
         self.setWindowTitle("PiP Cam")
         self.setMinimumSize(820, 520)
@@ -122,6 +147,7 @@ class Launcher(QWidget):
         self.preview_worker: CameraWorker | None = None
         self._last_preview_image: QImage | None = None
 
+        self._selected_avatar_id: str = ""
         self._cached_avatar_path: str = ""
         self._cached_avatar_pixmap: QPixmap | None = None
         self._cached_avatar_render_key: tuple | None = None
@@ -153,7 +179,7 @@ class Launcher(QWidget):
         # System Tray com ações rápidas
         self.tray_icon: SystemTrayIcon | None = None
         if QSystemTrayIcon.isSystemTrayAvailable():
-            self.tray_icon = SystemTrayIcon(resource_path("assets/pipcam_icon.ico"))
+            self.tray_icon = SystemTrayIcon(logo_path)
             self.tray_icon.restore_requested.connect(self.restore_from_tray)
             self.tray_icon.quit_requested.connect(self.quit_application)
             self.tray_icon.toggle_visibility_requested.connect(
@@ -164,6 +190,7 @@ class Launcher(QWidget):
             self.tray_icon.toggle_click_through_requested.connect(
                 self._tray_toggle_click_through
             )
+            self.tray_icon.close_widgets_requested.connect(self.close_all_pips)
 
         # ==========================================
         # Layout Principal (TopDivider | Sidebar | Páginas + Preview)
@@ -195,8 +222,12 @@ class Launcher(QWidget):
                 "Configure o dispositivo de vídeo, proporção e recorte da imagem.",
             ),
             (
-                "Aparência e Avatar",
-                "Personalize a borda do overlay e o enquadramento da foto de perfil.",
+                "Avatares",
+                "Gerencie sua biblioteca de avatares e personalize cada foto individualmente.",
+            ),
+            (
+                "Aparência",
+                "Personalize a borda padrão e o estilo visual do overlay.",
             ),
             (
                 "Áudio e Sistema",
@@ -225,6 +256,7 @@ class Launcher(QWidget):
 
         self.pages = AnimatedStackedWidget()
         self.pages.addWidget(self._build_camera_page())
+        self.pages.addWidget(self._build_avatars_page())
         self.pages.addWidget(self._build_appearance_page())
         self.pages.addWidget(self._build_audio_system_page())
         self.pages.currentChanged.connect(self._on_page_changed)
@@ -416,6 +448,7 @@ class Launcher(QWidget):
         self.nav_group.setExclusive(True)
 
         self.nav_camera = SidebarNavButton("Câmera", "camera", fixed_icon_center_x=22)
+        self.nav_avatars = SidebarNavButton("Avatares", "user", fixed_icon_center_x=22)
         self.nav_appearance = SidebarNavButton(
             "Aparência", "palette", fixed_icon_center_x=22
         )
@@ -424,7 +457,12 @@ class Launcher(QWidget):
         )
 
         for idx, btn in enumerate(
-            (self.nav_camera, self.nav_appearance, self.nav_audio_system)
+            (
+                self.nav_camera,
+                self.nav_avatars,
+                self.nav_appearance,
+                self.nav_audio_system,
+            )
         ):
             self.nav_group.addButton(btn, idx)
             self._sidebar_layout.addWidget(btn)
@@ -493,7 +531,12 @@ class Launcher(QWidget):
         target_w = self.SIDEBAR_COLLAPSED_W if collapsed else self.SIDEBAR_EXPANDED_W
         do_anim = animate and self.isVisible()
 
-        for btn in (self.nav_camera, self.nav_appearance, self.nav_audio_system):
+        for btn in (
+            self.nav_camera,
+            self.nav_avatars,
+            self.nav_appearance,
+            self.nav_audio_system,
+        ):
             btn.set_collapsed(collapsed, animate=do_anim)
 
         self.btn_hotkeys.set_collapsed(
@@ -582,6 +625,7 @@ class Launcher(QWidget):
         self.mode_combo.setFixedHeight(34)
         self.mode_combo.addItems(SUPPORTED_MODES)
         self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
+        self.mode_combo.textActivated.connect(self._on_mode_activated)
         card_dev.add_widget_row("Formato", self.mode_combo)
 
         self.size_input = QLineEdit()
@@ -603,6 +647,15 @@ class Launcher(QWidget):
             "Espelhar vídeo",
             self.check_mirror,
             "Inverte horizontalmente o feed da webcam",
+        )
+
+        self.check_use_avatar = ToggleSwitch()
+        self.check_use_avatar.setChecked(False)
+        self.check_use_avatar.toggled.connect(self._on_use_avatar_switch_toggled)
+        self._row_use_avatar = card_dev.add_toggle_row(
+            "Modo Avatar",
+            self.check_use_avatar,
+            "Usa o avatar selecionado no lugar da webcam (Alt+A)",
         )
 
         # Card 2: Zoom e Pan
@@ -670,7 +723,299 @@ class Launcher(QWidget):
         return self._wrap_page([card_dev, card_crop])
 
     # ==========================================
-    # Página 2: Aparência e Avatar
+    # Página 2: Avatares
+    # ==========================================
+
+    def _build_avatars_page(self) -> QScrollArea:
+        # Card 1: Biblioteca de Avatares
+        self.card_avatar_library = SettingsCard("Biblioteca de Avatares", "image")
+
+        self.btn_preview_avatar = HoverAnimatedButton(
+            "Usar Avatar",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            checked_bg="#26376B",
+            border="#2A3042",
+            hover_border="#424D6B",
+            checked_border=COLORS["accent"],
+            radius=8,
+        )
+        self.btn_preview_avatar.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_preview_avatar.setFixedHeight(30)
+        self.btn_preview_avatar.setFixedWidth(104)
+        self.btn_preview_avatar.setCheckable(True)
+        self.btn_preview_avatar.setIcon(
+            get_icon("user", color=COLORS["text_primary"], size=13)
+        )
+        self.btn_preview_avatar.setIconSize(QSize(13, 13))
+        self.btn_preview_avatar.setToolTip("Alterna preview entre Câmera e Avatar")
+        self.btn_preview_avatar.clicked.connect(self._on_avatar_preview_toggled)
+        self.btn_preview_avatar.clicked.connect(self._on_setting_changed)
+
+        self.btn_add_avatar = HoverAnimatedButton(
+            "Adicionar",
+            bg=COLORS["accent"],
+            hover_bg=COLORS["accent_hover"],
+            pressed_bg=COLORS["accent_pressed"],
+            border="#00000000",
+            hover_border="#00000000",
+            text_color="#FFFFFF",
+            hover_text_color="#FFFFFF",
+            radius=8,
+        )
+        self.btn_add_avatar.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_add_avatar.setFixedHeight(30)
+        self.btn_add_avatar.setFixedWidth(96)
+        self.btn_add_avatar.setIcon(get_icon("plus", color="#FFFFFF", size=13))
+        self.btn_add_avatar.setIconSize(QSize(13, 13))
+        self.btn_add_avatar.setToolTip(
+            "Adicionar uma ou mais fotos à biblioteca de avatares"
+        )
+        self.btn_add_avatar.clicked.connect(self.choose_avatars)
+
+        self.card_avatar_library.add_header_widget(self.btn_preview_avatar)
+        self.card_avatar_library.add_header_widget(self.btn_add_avatar)
+
+        self.avatar_gallery = AvatarGalleryWidget()
+        self.avatar_gallery.avatar_selected.connect(self._on_avatar_selected)
+        self.avatar_gallery.avatar_remove_requested.connect(
+            self._on_avatar_remove_requested
+        )
+        self.avatar_gallery.files_dropped.connect(self._import_avatar_files)
+        self.avatar_gallery.add_clicked.connect(self.choose_avatars)
+        self.card_avatar_library.add_custom_widget(self.avatar_gallery)
+
+        self.check_sync_avatar_live = ToggleSwitch()
+        self.check_sync_avatar_live.setChecked(True)
+        self.check_sync_avatar_live.stateChanged.connect(
+            self._on_sync_avatar_live_toggled
+        )
+        self.card_avatar_library.add_toggle_row(
+            "Aplicar ao vivo no widget ativo",
+            self.check_sync_avatar_live,
+            "Atualiza a câmera aberta ao selecionar ou editar avatares",
+        )
+
+        self.avatar_shortcut_hint = QLabel(
+            "Atalho global para alternar Câmera ↔ Avatar: Alt+A"
+        )
+        self.avatar_shortcut_hint.setObjectName("FieldHint")
+        self.avatar_shortcut_hint.setWordWrap(True)
+        self.avatar_shortcut_hint.setMinimumHeight(20)
+        self.card_avatar_library.add_custom_widget(self.avatar_shortcut_hint)
+
+        # Card 2: Configurações do Avatar Selecionado
+        self.card_avatar = SettingsCard("Configurações do Avatar", "sliders")
+
+        self.btn_remove_avatar = HoverAnimatedButton(
+            "",
+            bg="#2A181D",
+            hover_bg=COLORS["danger"],
+            pressed_bg="#B91C1C",
+            border="#52262E",
+            hover_border=COLORS["danger"],
+            radius=8,
+        )
+        self.btn_remove_avatar.setFixedSize(30, 30)
+        self.btn_remove_avatar.setIcon(get_icon("trash", color="#FCA5A5", size=14))
+        self.btn_remove_avatar.setIconSize(QSize(14, 14))
+        self.btn_remove_avatar.setToolTip("Remover avatar selecionado")
+        self.btn_remove_avatar.clicked.connect(self._remove_selected_avatar)
+        self.card_avatar.add_header_widget(self.btn_remove_avatar)
+
+        self._avatar_options_group = FadeEnabledGroup()
+
+        self.avatar_name_input = QLineEdit()
+        self.avatar_name_input.setFixedHeight(34)
+        self.avatar_name_input.setPlaceholderText("Nome do avatar")
+        self.avatar_name_input.textChanged.connect(self._on_avatar_detail_changed)
+        self.avatar_name_input.editingFinished.connect(
+            self._on_avatar_name_editing_finished
+        )
+        self._avatar_options_group.add_widget_row("Nome", self.avatar_name_input)
+
+        self.avatar_mode_combo = ModernComboBox()
+        self.avatar_mode_combo.setFixedHeight(34)
+        self.avatar_mode_combo.addItems(AVATAR_MODE_UI_OPTIONS)
+        self.avatar_mode_combo.currentTextChanged.connect(
+            self._on_avatar_mode_changed
+        )
+        self._avatar_options_group.add_widget_row("Formato", self.avatar_mode_combo)
+
+        self.avatar_size_input = QLineEdit()
+        self.avatar_size_input.setFixedHeight(34)
+        self.avatar_size_input.setValidator(
+            QIntValidator(MIN_WIDGET_SIZE, MAX_WIDGET_SIZE, self)
+        )
+        self.avatar_size_input.setPlaceholderText("300")
+        self.avatar_size_input.textChanged.connect(self._on_avatar_size_text_changed)
+        self.avatar_size_input.editingFinished.connect(
+            self._on_avatar_size_editing_finished
+        )
+        self._row_avatar_size = self._avatar_options_group.add_widget_row(
+            "Tamanho Base",
+            self.avatar_size_input,
+            hint=f"Entre {MIN_WIDGET_SIZE} e {MAX_WIDGET_SIZE} px",
+        )
+
+        self.avatar_zoom_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.avatar_zoom_slider.setRange(100, 500)
+        self.avatar_zoom_slider.setValue(100)
+        self.avatar_zoom_label = QLabel("1.0x")
+        self.avatar_zoom_slider.valueChanged.connect(
+            lambda v: self.avatar_zoom_label.setText(f"{v / 100:.1f}x")
+        )
+        self.avatar_zoom_slider.valueChanged.connect(self._on_avatar_detail_changed)
+        self.avatar_zoom_slider.sliderPressed.connect(
+            self._cancel_avatar_framing_reset_anim
+        )
+        self.avatar_zoom_container = self._make_slider_control(
+            self.avatar_zoom_slider, self.avatar_zoom_label
+        )
+        self._avatar_options_group.add_widget_row(
+            "Zoom do Avatar", self.avatar_zoom_container
+        )
+
+        self.avatar_pan_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.avatar_pan_slider.setRange(0, 100)
+        self.avatar_pan_slider.setValue(50)
+        self.avatar_pan_slider.setSingleStep(5)
+        self.avatar_pan_label = QLabel("Centro")
+        self.avatar_pan_slider.valueChanged.connect(self.update_avatar_pan_label)
+        self.avatar_pan_slider.valueChanged.connect(self._on_avatar_detail_changed)
+        self.avatar_pan_slider.sliderPressed.connect(
+            self._cancel_avatar_framing_reset_anim
+        )
+        self.avatar_pan_container = self._make_slider_control(
+            self.avatar_pan_slider, self.avatar_pan_label
+        )
+        self._avatar_options_group.add_widget_row(
+            "Alinhamento Y", self.avatar_pan_container
+        )
+
+        self.avatar_pan_x_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.avatar_pan_x_slider.setRange(0, 100)
+        self.avatar_pan_x_slider.setValue(50)
+        self.avatar_pan_x_slider.setSingleStep(5)
+        self.avatar_pan_x_label = QLabel("Centro")
+        self.avatar_pan_x_slider.valueChanged.connect(self.update_avatar_pan_x_label)
+        self.avatar_pan_x_slider.valueChanged.connect(self._on_avatar_detail_changed)
+        self.avatar_pan_x_slider.sliderPressed.connect(
+            self._cancel_avatar_framing_reset_anim
+        )
+        self.avatar_pan_x_container = self._make_slider_control(
+            self.avatar_pan_x_slider, self.avatar_pan_x_label
+        )
+        self._avatar_options_group.add_widget_row(
+            "Alinhamento X", self.avatar_pan_x_container
+        )
+
+        self.check_avatar_mirror = ToggleSwitch()
+        self.check_avatar_mirror.setChecked(False)
+        self.check_avatar_mirror.stateChanged.connect(self._on_avatar_detail_changed)
+        self._avatar_options_group.add_toggle_row(
+            "Espelhar horizontalmente",
+            self.check_avatar_mirror,
+            "Inverte horizontalmente a foto deste avatar",
+        )
+
+        self.btn_reset_avatar_framing = HoverAnimatedButton(
+            "Redefinir Enquadramento",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            text_color=COLORS["text_secondary"],
+            hover_text_color=COLORS["text_primary"],
+            radius=8,
+        )
+        self.btn_reset_avatar_framing.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_reset_avatar_framing.setIcon(
+            get_icon("rotate-ccw", color=COLORS["text_secondary"], size=14)
+        )
+        self.btn_reset_avatar_framing.setIconSize(QSize(14, 14))
+        self.btn_reset_avatar_framing.setFixedHeight(34)
+        self.btn_reset_avatar_framing.setToolTip(
+            "Redefinir Zoom, Alinhamento Y, Alinhamento X e Espelhamento deste avatar"
+        )
+        self.btn_reset_avatar_framing.clicked.connect(self._reset_avatar_framing)
+        self._avatar_options_group.add_custom_widget(self.btn_reset_avatar_framing)
+
+        self.card_avatar.add_custom_widget(self._avatar_options_group)
+
+        # Card 3: Borda Individual do Avatar
+        self.card_avatar_border = SettingsCard("Borda deste Avatar", "palette")
+        self._avatar_border_group = FadeEnabledGroup()
+
+        self.avatar_border_mode_combo = ModernComboBox()
+        self.avatar_border_mode_combo.setFixedHeight(34)
+        self.avatar_border_mode_combo.addItems(AVATAR_BORDER_MODE_UI_OPTIONS)
+        self.avatar_border_mode_combo.currentTextChanged.connect(
+            self._on_avatar_border_mode_changed
+        )
+        self._avatar_border_group.add_widget_row(
+            "Modo da Borda", self.avatar_border_mode_combo
+        )
+
+        self.avatar_color_container = QWidget()
+        av_color_outer = QVBoxLayout(self.avatar_color_container)
+        av_color_outer.setContentsMargins(0, 0, 0, 0)
+        av_color_outer.setSpacing(8)
+
+        self.avatar_color_swatches = ColorSwatchBar()
+        self.avatar_color_swatches.color_selected.connect(
+            self._on_avatar_swatch_selected
+        )
+
+        av_color_row = QHBoxLayout()
+        av_color_row.setSpacing(6)
+        self.avatar_color_input = QLineEdit()
+        self.avatar_color_input.setFixedHeight(34)
+        self.avatar_color_input.setPlaceholderText("#5B7CFA")
+        self.avatar_color_input.textChanged.connect(
+            self._on_avatar_color_text_changed
+        )
+        self.avatar_color_input.editingFinished.connect(
+            self._on_avatar_color_input_edited
+        )
+        self.btn_avatar_color = HoverAnimatedButton(
+            "Seletor",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            radius=8,
+        )
+        self.btn_avatar_color.setFixedHeight(34)
+        self.btn_avatar_color.setFixedWidth(74)
+        self.btn_avatar_color.clicked.connect(self.choose_avatar_color)
+        av_color_row.addWidget(self.avatar_color_input, 1)
+        av_color_row.addWidget(self.btn_avatar_color)
+
+        av_color_outer.addWidget(self.avatar_color_swatches)
+        av_color_outer.addLayout(av_color_row)
+        self._avatar_border_group.add_widget_row(
+            "Cor da Borda", self.avatar_color_container
+        )
+
+        self.avatar_border_hint = QLabel(
+            "Herda o modo e a cor configurados na aba Aparência."
+        )
+        self.avatar_border_hint.setObjectName("FieldHint")
+        self.avatar_border_hint.setWordWrap(True)
+        self._avatar_border_group.add_custom_widget(self.avatar_border_hint)
+
+        self.card_avatar_border.add_custom_widget(self._avatar_border_group)
+
+        return self._wrap_page(
+            [self.card_avatar_library, self.card_avatar, self.card_avatar_border]
+        )
+
+    # ==========================================
+    # Página 3: Aparência
     # ==========================================
 
     def _build_appearance_page(self) -> QScrollArea:
@@ -743,128 +1088,7 @@ class Launcher(QWidget):
             ),
         )
 
-        # Card 2: Avatar
-        self.card_avatar = SettingsCard("Modo Avatar", "user")
-
-        avatar_row = QWidget()
-        av_layout = QHBoxLayout(avatar_row)
-        av_layout.setContentsMargins(0, 0, 0, 0)
-        av_layout.setSpacing(6)
-
-        self.avatar_input = QLineEdit()
-        self.avatar_input.setFixedHeight(34)
-        self.avatar_input.setPlaceholderText("Nenhuma foto selecionada")
-        self.avatar_input.setReadOnly(True)
-
-        self.btn_avatar = self._make_icon_btn("folder", "Selecionar foto de avatar")
-        self.btn_avatar.clicked.connect(self.choose_avatar)
-
-        self.btn_preview_avatar = HoverAnimatedButton(
-            "Avatar",
-            bg=COLORS["bg_input"],
-            hover_bg=COLORS["bg_input_hover"],
-            pressed_bg="#1B202E",
-            checked_bg="#26376B",
-            border="#2A3042",
-            hover_border="#424D6B",
-            checked_border=COLORS["accent"],
-            radius=8,
-        )
-        self.btn_preview_avatar.setFixedHeight(34)
-        self.btn_preview_avatar.setFixedWidth(84)
-        self.btn_preview_avatar.setCheckable(True)
-        self.btn_preview_avatar.setIcon(
-            get_icon("user", color=COLORS["text_primary"], size=14)
-        )
-        self.btn_preview_avatar.setToolTip("Alterna preview entre Câmera e Avatar")
-        self.btn_preview_avatar.clicked.connect(self._on_avatar_preview_toggled)
-        self.btn_preview_avatar.clicked.connect(self._on_setting_changed)
-
-        av_layout.addWidget(self.avatar_input, 1)
-        av_layout.addWidget(self.btn_avatar)
-        av_layout.addWidget(self.btn_preview_avatar)
-        self._row_avatar = self.card_avatar.add_widget_row("Foto (Alt+A)", avatar_row)
-
-        self._avatar_options_group = FadeEnabledGroup()
-
-        self.avatar_zoom_slider = SmoothSlider(Qt.Orientation.Horizontal)
-        self.avatar_zoom_slider.setRange(100, 500)
-        self.avatar_zoom_slider.setValue(100)
-        self.avatar_zoom_label = QLabel("1.0x")
-        self.avatar_zoom_slider.valueChanged.connect(
-            lambda v: self.avatar_zoom_label.setText(f"{v / 100:.1f}x")
-        )
-        self.avatar_zoom_slider.valueChanged.connect(self._on_setting_changed)
-        self.avatar_zoom_slider.sliderPressed.connect(
-            self._cancel_avatar_framing_reset_anim
-        )
-        self.avatar_zoom_container = self._make_slider_control(
-            self.avatar_zoom_slider, self.avatar_zoom_label
-        )
-        self._avatar_options_group.add_widget_row(
-            "Zoom do Avatar", self.avatar_zoom_container
-        )
-
-        self.avatar_pan_slider = SmoothSlider(Qt.Orientation.Horizontal)
-        self.avatar_pan_slider.setRange(0, 100)
-        self.avatar_pan_slider.setValue(50)
-        self.avatar_pan_slider.setSingleStep(5)
-        self.avatar_pan_label = QLabel("Centro")
-        self.avatar_pan_slider.valueChanged.connect(self.update_avatar_pan_label)
-        self.avatar_pan_slider.valueChanged.connect(self._on_setting_changed)
-        self.avatar_pan_slider.sliderPressed.connect(
-            self._cancel_avatar_framing_reset_anim
-        )
-        self.avatar_pan_container = self._make_slider_control(
-            self.avatar_pan_slider, self.avatar_pan_label
-        )
-        self._avatar_options_group.add_widget_row(
-            "Alinhamento Y", self.avatar_pan_container
-        )
-
-        self.avatar_pan_x_slider = SmoothSlider(Qt.Orientation.Horizontal)
-        self.avatar_pan_x_slider.setRange(0, 100)
-        self.avatar_pan_x_slider.setValue(50)
-        self.avatar_pan_x_slider.setSingleStep(5)
-        self.avatar_pan_x_label = QLabel("Centro")
-        self.avatar_pan_x_slider.valueChanged.connect(self.update_avatar_pan_x_label)
-        self.avatar_pan_x_slider.valueChanged.connect(self._on_setting_changed)
-        self.avatar_pan_x_slider.sliderPressed.connect(
-            self._cancel_avatar_framing_reset_anim
-        )
-        self.avatar_pan_x_container = self._make_slider_control(
-            self.avatar_pan_x_slider, self.avatar_pan_x_label
-        )
-        self._avatar_options_group.add_widget_row(
-            "Alinhamento X", self.avatar_pan_x_container
-        )
-
-        self.btn_reset_avatar_framing = HoverAnimatedButton(
-            "Redefinir Enquadramento",
-            bg=COLORS["bg_input"],
-            hover_bg=COLORS["bg_input_hover"],
-            pressed_bg="#1B202E",
-            border="#2A3042",
-            hover_border="#424D6B",
-            text_color=COLORS["text_secondary"],
-            hover_text_color=COLORS["text_primary"],
-            radius=8,
-        )
-        self.btn_reset_avatar_framing.setStyleSheet("font-size: 12px; font-weight: 600;")
-        self.btn_reset_avatar_framing.setIcon(
-            get_icon("rotate-ccw", color=COLORS["text_secondary"], size=14)
-        )
-        self.btn_reset_avatar_framing.setIconSize(QSize(14, 14))
-        self.btn_reset_avatar_framing.setFixedHeight(34)
-        self.btn_reset_avatar_framing.setToolTip(
-            "Redefinir Zoom, Alinhamento Y e Alinhamento X do Avatar para o padrão"
-        )
-        self.btn_reset_avatar_framing.clicked.connect(self._reset_avatar_framing)
-        self._avatar_options_group.add_custom_widget(self.btn_reset_avatar_framing)
-
-        self.card_avatar.add_custom_widget(self._avatar_options_group)
-
-        return self._wrap_page([self.card_border, self.card_avatar])
+        return self._wrap_page([self.card_border])
 
     # ==========================================
     # Página 3: Áudio e Sistema
@@ -1090,6 +1314,26 @@ class Launcher(QWidget):
             self.preview_specs_label, alignment=Qt.AlignmentFlag.AlignCenter
         )
 
+        # Seletor rápido de template de avatar diretamente no painel de pré-visualização
+        preview_avatar_row = QHBoxLayout()
+        preview_avatar_row.setContentsMargins(0, 2, 0, 0)
+        preview_avatar_row.setSpacing(8)
+        preview_av_icon = QLabel()
+        preview_av_icon.setPixmap(
+            get_svg_pixmap("user", color=COLORS["text_secondary"], size=15)
+        )
+        preview_av_icon.setFixedSize(16, 16)
+        preview_av_icon.setToolTip("Template de Avatar")
+        self.preview_avatar_combo = ModernComboBox()
+        self.preview_avatar_combo.setFixedHeight(32)
+        self.preview_avatar_combo.setToolTip("Escolher template de avatar no preview")
+        self.preview_avatar_combo.activated.connect(
+            self._on_preview_avatar_combo_activated
+        )
+        preview_avatar_row.addWidget(preview_av_icon)
+        preview_avatar_row.addWidget(self.preview_avatar_combo, 1)
+        stage_layout.addLayout(preview_avatar_row)
+
         hint_label = QLabel(
             "Passe o mouse para testar os controles · Scroll tamanho · Ctrl+Scroll zoom"
         )
@@ -1097,6 +1341,45 @@ class Launcher(QWidget):
         hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint_label.setWordWrap(True)
         stage_layout.addWidget(hint_label)
+
+        # Barra contextual exibida quando há widgets ativos (permite destravar Click-Through ou fechar)
+        self.btn_unlock_click_through = HoverAnimatedButton(
+            "Destravar Click-Through (Alt+L)",
+            bg="#3B2B12",
+            hover_bg="#543D18",
+            pressed_bg="#2B1F0D",
+            border="#B45309",
+            hover_border="#F59E0B",
+            text_color="#FDE68A",
+            hover_text_color="#FFFFFF",
+            radius=9,
+        )
+        self.btn_unlock_click_through.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_unlock_click_through.setIcon(get_icon("lock", color="#FBBF24", size=14))
+        self.btn_unlock_click_through.setIconSize(QSize(14, 14))
+        self.btn_unlock_click_through.setFixedHeight(36)
+        self.btn_unlock_click_through.clicked.connect(self.unlock_all_click_through)
+        self.btn_unlock_click_through.hide()
+        stage_layout.addWidget(self.btn_unlock_click_through)
+
+        self.btn_close_pips = HoverAnimatedButton(
+            "Fechar Câmera Ativa",
+            bg="#2A181D",
+            hover_bg=COLORS["danger"],
+            pressed_bg="#B91C1C",
+            border="#52262E",
+            hover_border=COLORS["danger"],
+            text_color="#FCA5A5",
+            hover_text_color="#FFFFFF",
+            radius=9,
+        )
+        self.btn_close_pips.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_close_pips.setIcon(get_icon("x", color="#FCA5A5", size=14))
+        self.btn_close_pips.setIconSize(QSize(14, 14))
+        self.btn_close_pips.setFixedHeight(36)
+        self.btn_close_pips.clicked.connect(self.close_all_pips)
+        self.btn_close_pips.hide()
+        stage_layout.addWidget(self.btn_close_pips)
 
         layout.addWidget(stage_card, 1)
 
@@ -1182,11 +1465,20 @@ class Launcher(QWidget):
                     if border_hk != "Desativado"
                     else "Atalho global desativado"
                 )
-        for child in self._row_avatar.findChildren(QLabel):
-            if child.objectName() == "FieldLabel":
-                child.setText(
-                    f"Foto ({avatar_hk})" if avatar_hk != "Desativado" else "Foto"
-                )
+        if hasattr(self, "avatar_shortcut_hint"):
+            self.avatar_shortcut_hint.setText(
+                f"Atalho global para alternar Câmera ↔ Avatar: {avatar_hk}"
+                if avatar_hk != "Desativado"
+                else "Atalho global para alternar Câmera ↔ Avatar desativado"
+            )
+        if hasattr(self, "_row_use_avatar"):
+            for child in self._row_use_avatar.findChildren(QLabel):
+                if child.objectName() == "FieldHint":
+                    child.setText(
+                        f"Usa o avatar selecionado no lugar da webcam ({avatar_hk})"
+                        if avatar_hk != "Desativado"
+                        else "Usa o avatar selecionado no lugar da webcam"
+                    )
         for child in self._row_mic_muted.findChildren(QLabel):
             if child.objectName() == "FieldHint":
                 child.setText(
@@ -1194,6 +1486,7 @@ class Launcher(QWidget):
                     if mic_hk != "Desativado"
                     else "Abre o widget com indicador vermelho"
                 )
+        self._sync_active_pips_ui()
 
     def open_hotkey_dialog(self):
         current = dict(self.all_configs.get("hotkeys", DEFAULT_HOTKEYS))
@@ -1232,9 +1525,57 @@ class Launcher(QWidget):
     # Carga de Configurações na UI (Sem Duplicação)
     # ==========================================
 
+    def _resolve_avatar_dir(self) -> str:
+        """Retorna AVATAR_DIR respeitando tanto monkeypatch em utils.functions quanto patch local."""
+        if AVATAR_DIR != _INITIAL_AVATAR_DIR:
+            return AVATAR_DIR
+        return uf.AVATAR_DIR
+
+    def _current_avatar_path(self) -> str:
+        selected = AvatarManager.get_avatar(self.all_configs, self._selected_avatar_id)
+        if selected is not None:
+            return selected.get("path", "")
+        return str(self.all_configs.get("avatar_path", "") or "").strip()
+
+    def _current_avatar_mode(self) -> str:
+        return ui_label_to_avatar_mode(self.avatar_mode_combo.currentText())
+
+    def _current_avatar_effective_mode(self) -> str:
+        av_mode = self._current_avatar_mode()
+        return av_mode if av_mode in SUPPORTED_MODES else self.mode_combo.currentText()
+
+    def _current_avatar_min_size(self) -> int:
+        return min_base_size_for_mode(
+            self._current_avatar_effective_mode(), MIN_WIDGET_SIZE
+        )
+
+    def _current_avatar_size(self) -> int:
+        min_s = self._current_avatar_min_size()
+        try:
+            return max(
+                min_s, min(MAX_WIDGET_SIZE, int(self.avatar_size_input.text()))
+            )
+        except (ValueError, TypeError):
+            return max(min_s, 300)
+
+    def _update_avatar_size_bounds_hint(self):
+        min_s = self._current_avatar_min_size()
+        self.avatar_size_input.setValidator(QIntValidator(min_s, MAX_WIDGET_SIZE, self))
+        if hasattr(self, "_row_avatar_size"):
+            for child in self._row_avatar_size.findChildren(QLabel):
+                if child.objectName() == "FieldHint":
+                    child.setText(f"Entre {min_s} e {MAX_WIDGET_SIZE} px")
+
+    def _current_avatar_border_mode(self) -> str:
+        return ui_label_to_border_mode(self.avatar_border_mode_combo.currentText())
+
     def refresh_launcher_ui(self, rescan_devices: bool = True):
         """Atualiza todos os controles do Launcher a partir do ConfigManager."""
         self.all_configs = self.config_manager.configs
+        if AvatarManager.sync_configs(
+            self.all_configs, avatar_dir=self._resolve_avatar_dir()
+        ):
+            self.config_manager.request_save()
 
         with block_signals(
             self.cam_combo,
@@ -1253,6 +1594,8 @@ class Launcher(QWidget):
             self.audio_threshold_slider,
             self.check_mic_muted,
             self.btn_preview_avatar,
+            self.check_use_avatar,
+            self.check_sync_avatar_live,
             self.check_multi_cam,
             self.check_hide_toolbar,
             self.check_hide_on_start,
@@ -1261,9 +1604,15 @@ class Launcher(QWidget):
             self.check_keep_cam_avatar,
             self.check_hotkey_focus_only,
             self.check_auto_start,
+            self.avatar_name_input,
+            self.avatar_mode_combo,
+            self.avatar_size_input,
             self.avatar_zoom_slider,
             self.avatar_pan_slider,
             self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
+            self.avatar_border_mode_combo,
+            self.avatar_color_input,
         ):
             if rescan_devices or self.cam_combo.count() == 0:
                 self.populate_cameras()
@@ -1292,12 +1641,26 @@ class Launcher(QWidget):
             self.border_width_slider.setValue(bw)
             self.border_width_label.setText(f"{bw}px")
 
-            avatar_path = self.all_configs.get("avatar_path", "")
-            self.avatar_input.setText(avatar_path)
+            selected_avatar = AvatarManager.get_selected_avatar(self.all_configs)
+            self._selected_avatar_id = (
+                selected_avatar["id"] if selected_avatar is not None else ""
+            )
+            avatar_path = (
+                selected_avatar["path"]
+                if selected_avatar is not None
+                else str(self.all_configs.get("avatar_path", "") or "")
+            )
             self._load_cached_avatar(avatar_path)
 
             use_avatar_default = bool(self.all_configs.get("use_avatar", False))
-            self.btn_preview_avatar.setChecked(use_avatar_default)
+            use_avatar_active = use_avatar_default and bool(
+                selected_avatar is not None or avatar_path
+            )
+            self.btn_preview_avatar.setChecked(use_avatar_active)
+            self.check_use_avatar.setChecked(use_avatar_active)
+            self.check_sync_avatar_live.setChecked(
+                bool(self.all_configs.get("sync_avatar_to_active_widget", True))
+            )
 
             border_mode = self.all_configs.get("border_mode", "Cor Sólida")
             self.border_mode_combo.setCurrentText(border_mode)
@@ -1352,16 +1715,11 @@ class Launcher(QWidget):
             self.audio_threshold_label.setText(f"{thresh_slider_val}%")
             self.vu_meter.set_threshold(threshold * 10.0)
 
-            av_zoom = int(self.all_configs.get("avatar_zoom", 100))
-            av_pan_y = int(self.all_configs.get("avatar_pan_y", 50))
-            av_pan_x = int(self.all_configs.get("avatar_pan_x", 50))
-            self.avatar_zoom_slider.setValue(av_zoom)
-            self.avatar_pan_slider.setValue(av_pan_y)
-            self.avatar_pan_x_slider.setValue(av_pan_x)
-            self.avatar_zoom_label.setText(f"{av_zoom / 100:.1f}x")
-            self.update_avatar_pan_label(av_pan_y)
-            self.update_avatar_pan_x_label(av_pan_x)
+            self._populate_avatar_editor_fields(selected_avatar)
 
+        self._refresh_avatar_gallery()
+        self._update_avatar_border_controls()
+        self._update_avatar_size_bounds_hint()
         self.toggle_border_config(border_mode)
         self.apply_mode_preview()
         self.set_sidebar_collapsed(
@@ -1495,12 +1853,63 @@ class Launcher(QWidget):
         self._sync_live_preview_chrome()
         self.restart_preview()
 
-    def _on_mode_changed(self, _text):
+    def _sync_avatar_mode_from_camera_selector(self, mode_text: str) -> bool:
+        """
+        Quando Modo Avatar está ativo e o avatar possui shape próprio, sincroniza
+        o formato escolhido em Dispositivo e Formato para atualizar preview e widget.
+        """
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._selected_avatar_id
+            and self._current_avatar_mode() in SUPPORTED_MODES
+            and mode_text in SUPPORTED_MODES
+            and self._current_avatar_mode() != mode_text
+        ):
+            min_av = min_base_size_for_mode(mode_text, MIN_WIDGET_SIZE)
+            clamped_av_size = max(min_av, self._current_avatar_size())
+            with block_signals(self.avatar_mode_combo, self.avatar_size_input):
+                self.avatar_mode_combo.setCurrentText(mode_text)
+                self.avatar_size_input.setText(str(clamped_av_size))
+            self._update_avatar_size_bounds_hint()
+            updated = AvatarManager.update_avatar(
+                self.all_configs,
+                self._selected_avatar_id,
+                mode=mode_text,
+                size=clamped_av_size,
+            )
+            if updated is not None and hasattr(self, "avatar_gallery"):
+                self.avatar_gallery.update_tile(
+                    updated,
+                    global_border_color=self.color_input.text().strip() or "#5B7CFA",
+                    global_border_mode=self.border_mode_combo.currentText(),
+                    global_mode=mode_text,
+                )
+            return True
+        return False
+
+    def _on_mode_activated(self, text: str):
+        if self._sync_avatar_mode_from_camera_selector(text):
+            self.save_current_launcher_settings()
+            self._sync_live_preview_chrome()
+            self._push_preview_params()
+            self._redraw_preview_now()
+            self._sync_open_pips()
+
+    def _on_mode_changed(self, text):
+        self._sync_avatar_mode_from_camera_selector(text)
         self.apply_mode_preview()
+        self._update_avatar_size_bounds_hint()
+        if hasattr(self, "avatar_gallery"):
+            self.avatar_gallery.refresh_global_border(
+                self.color_input.text().strip() or "#5B7CFA",
+                self.border_mode_combo.currentText(),
+                global_mode=self.mode_combo.currentText(),
+            )
         self.save_current_launcher_settings()
         self._sync_live_preview_chrome()
         self._push_preview_params()
         self._redraw_preview_now()
+        self._sync_open_pips()
 
     def _on_setting_changed(self, *_args):
         self.save_current_launcher_settings()
@@ -1522,25 +1931,18 @@ class Launcher(QWidget):
 
     def _sync_live_preview_chrome(self):
         """Mantém toolbar de hover e badge de dimensões sincronizados no preview."""
+        eff_border_mode = self._get_effective_preview_border_mode()
         self.preview_label.set_hide_toolbar(self.check_hide_toolbar.isChecked())
         self.preview_label.sync_toolbar_states(
             is_mic_muted=self.check_mic_muted.isChecked(),
             use_avatar=self.btn_preview_avatar.isChecked(),
-            is_audio_mode=(
-                self.border_mode_combo.currentText() == "Sinalizador de Áudio"
-            ),
+            is_audio_mode=(eff_border_mode == AVATAR_BORDER_MODE_AUDIO),
             show_border=self.check_show_border.isChecked(),
             hotkeys=self.all_configs.get("hotkeys", DEFAULT_HOTKEYS),
         )
 
-        min_s = self._current_min_size()
-        try:
-            base_size = max(
-                min_s, min(MAX_WIDGET_SIZE, int(self.size_input.text()))
-            )
-        except (ValueError, TypeError):
-            base_size = max(min_s, 300)
-        mode = self.mode_combo.currentText()
+        mode = self._get_effective_preview_mode()
+        base_size = self._get_effective_preview_size()
         self.preview_label.set_mode(mode)
         w, h = compute_dimensions(base_size, mode)
         zoom_val = (
@@ -1554,11 +1956,22 @@ class Launcher(QWidget):
             tags.append("máx. preview")
         if self.check_hide_toolbar.isChecked():
             tags.append("Slim")
-        if self.border_mode_combo.currentText() == "Sinalizador de Áudio":
+        if eff_border_mode == AVATAR_BORDER_MODE_AUDIO:
             tags.append("Mutado" if self.check_mic_muted.isChecked() else "Áudio")
         self.preview_specs_label.setText(" · ".join(tags))
 
     def _preview_adjust_size(self, delta: int):
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+            and self._selected_avatar_id
+        ):
+            min_s = self._current_avatar_min_size()
+            curr = self._current_avatar_size()
+            new_val = max(min_s, min(MAX_WIDGET_SIZE, curr + delta))
+            if new_val != curr:
+                self.avatar_size_input.setText(str(new_val))
+            return
         min_s = self._current_min_size()
         try:
             curr = int(self.size_input.text())
@@ -1584,6 +1997,15 @@ class Launcher(QWidget):
         slider.setValue(max(100, min(500, slider.value() + delta)))
 
     def _preview_cycle_format(self):
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+            and self._current_avatar_mode() in SUPPORTED_MODES
+        ):
+            curr = self._current_avatar_mode()
+            nxt = (SUPPORTED_MODES.index(curr) + 1) % len(SUPPORTED_MODES)
+            self.avatar_mode_combo.setCurrentText(SUPPORTED_MODES[nxt])
+            return
         curr = self.mode_combo.currentText()
         try:
             nxt = (SUPPORTED_MODES.index(curr) + 1) % len(SUPPORTED_MODES)
@@ -1598,6 +2020,19 @@ class Launcher(QWidget):
             self._on_setting_changed()
 
     def _preview_toggle_border_mode(self):
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+            and self._current_avatar_border_mode()
+            in (AVATAR_BORDER_MODE_SOLID, AVATAR_BORDER_MODE_AUDIO)
+        ):
+            nxt = (
+                AVATAR_BORDER_MODE_AUDIO
+                if self._current_avatar_border_mode() == AVATAR_BORDER_MODE_SOLID
+                else AVATAR_BORDER_MODE_SOLID
+            )
+            self.avatar_border_mode_combo.setCurrentText(nxt)
+            return
         nxt = (
             "Sinalizador de Áudio"
             if self.border_mode_combo.currentText() == "Cor Sólida"
@@ -1610,12 +2045,23 @@ class Launcher(QWidget):
         if count > 1:
             self.cam_combo.setCurrentIndex((self.cam_combo.currentIndex() + 1) % count)
 
+    def _sync_avatar_size_from_camera_input(self, val: int):
+        if self.btn_preview_avatar.isChecked() and self._selected_avatar_id:
+            min_av = self._current_avatar_min_size()
+            clamped = max(min_av, min(MAX_WIDGET_SIZE, int(val)))
+            with block_signals(self.avatar_size_input):
+                self.avatar_size_input.setText(str(clamped))
+            AvatarManager.update_avatar(
+                self.all_configs, self._selected_avatar_id, size=clamped
+            )
+
     def _on_size_text_changed(self, text: str):
         try:
             val = int(text)
         except ValueError:
             return
         if self._current_min_size() <= val <= MAX_WIDGET_SIZE:
+            self._sync_avatar_size_from_camera_input(val)
             self._on_setting_changed()
 
     def _on_size_editing_finished(self):
@@ -1628,12 +2074,46 @@ class Launcher(QWidget):
         if self.size_input.text() != str(clamped):
             with block_signals(self.size_input):
                 self.size_input.setText(str(clamped))
+        self._sync_avatar_size_from_camera_input(clamped)
         self._on_setting_changed()
+
+    def _on_avatar_size_text_changed(self, text: str):
+        try:
+            val = int(text)
+        except ValueError:
+            return
+        if self._current_avatar_min_size() <= val <= MAX_WIDGET_SIZE:
+            self._on_avatar_detail_changed()
+
+    def _on_avatar_size_editing_finished(self):
+        min_s = self._current_avatar_min_size()
+        try:
+            val = int(self.avatar_size_input.text())
+        except (ValueError, TypeError):
+            val = max(min_s, 300)
+        clamped = max(min_s, min(MAX_WIDGET_SIZE, val))
+        if self.avatar_size_input.text() != str(clamped):
+            with block_signals(self.avatar_size_input):
+                self.avatar_size_input.setText(str(clamped))
+        self._on_avatar_detail_changed()
+
+    def _on_avatar_mode_changed(self, _label: str):
+        self._update_avatar_size_bounds_hint()
+        min_s = self._current_avatar_min_size()
+        curr = self._current_avatar_size()
+        if self.avatar_size_input.text() != str(max(min_s, curr)):
+            with block_signals(self.avatar_size_input):
+                self.avatar_size_input.setText(str(max(min_s, curr)))
+        self._on_avatar_detail_changed()
 
     def _on_color_text_changed(self, text: str):
         stripped = text.strip()
         if len(stripped) in (4, 7) and stripped.startswith("#") and QColor(stripped).isValid():
             self.color_swatches.set_active_color(stripped)
+            if hasattr(self, "avatar_gallery"):
+                self.avatar_gallery.refresh_global_border(
+                    stripped, self.border_mode_combo.currentText()
+                )
             self._on_setting_changed()
 
     def _animate_page_header_fade(self):
@@ -1665,6 +2145,8 @@ class Launcher(QWidget):
     def _on_page_changed(self, index):
         if hasattr(self, "_avatar_options_group"):
             self._avatar_options_group.finish_immediately()
+        if hasattr(self, "_avatar_border_group"):
+            self._avatar_border_group.finish_immediately()
         if 0 <= index < len(self._page_headers):
             title, subtitle = self._page_headers[index]
             self.page_title_label.setText(title)
@@ -1676,10 +2158,17 @@ class Launcher(QWidget):
     def _on_swatch_selected(self, hex_color: str):
         self.color_input.setText(hex_color)
         self.color_swatches.set_active_color(hex_color)
+        self.avatar_gallery.refresh_global_border(
+            hex_color, self.border_mode_combo.currentText()
+        )
         self._on_setting_changed()
 
     def _on_color_input_edited(self):
-        self.color_swatches.set_active_color(self.color_input.text().strip())
+        color_txt = self.color_input.text().strip()
+        self.color_swatches.set_active_color(color_txt)
+        self.avatar_gallery.refresh_global_border(
+            color_txt or "#5B7CFA", self.border_mode_combo.currentText()
+        )
         self._on_setting_changed()
 
     # ==========================================
@@ -1689,8 +2178,10 @@ class Launcher(QWidget):
     def _should_run_mic_preview(self) -> bool:
         if not self.isVisible():
             return False
-        on_audio_page = self.pages.currentIndex() == 2
-        is_audio_mode = self.border_mode_combo.currentText() == "Sinalizador de Áudio"
+        on_audio_page = self.pages.currentIndex() == self.PAGE_AUDIO_SYSTEM
+        is_audio_mode = (
+            self._get_effective_preview_border_mode() == AVATAR_BORDER_MODE_AUDIO
+        )
         return on_audio_page or is_audio_mode
 
     def _sync_mic_preview_state(self):
@@ -1747,7 +2238,7 @@ class Launcher(QWidget):
 
         if (
             prev_speaking != now_speaking
-            and self.border_mode_combo.currentText() == "Sinalizador de Áudio"
+            and self._get_effective_preview_border_mode() == AVATAR_BORDER_MODE_AUDIO
         ):
             self._redraw_preview_now()
 
@@ -1767,6 +2258,10 @@ class Launcher(QWidget):
     def toggle_border_config(self, mode_text):
         is_solid = mode_text == "Cor Sólida"
         self.card_border.set_row_visible(self.color_container, is_solid)
+        if hasattr(self, "avatar_gallery"):
+            self.avatar_gallery.refresh_global_border(
+                self.color_input.text().strip() or "#5B7CFA", mode_text
+            )
         self._update_avatar_controls_visibility()
         self._sync_mic_preview_state()
 
@@ -1900,7 +2395,7 @@ class Launcher(QWidget):
         self._sync_live_preview_chrome()
         self._redraw_preview_now()
 
-        if self.active_pips:
+        if self.active_pips and self.check_sync_avatar_live.isChecked():
             payload = {
                 "avatar_zoom": zi,
                 "avatar_pan_y": yi,
@@ -1918,20 +2413,24 @@ class Launcher(QWidget):
         self.avatar_pan_slider.set_visual_value(None)
         self.avatar_pan_x_slider.set_visual_value(None)
         with block_signals(
-            self.avatar_zoom_slider, self.avatar_pan_slider, self.avatar_pan_x_slider
+            self.avatar_zoom_slider,
+            self.avatar_pan_slider,
+            self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
         ):
             self.avatar_zoom_slider.setValue(100)
             self.avatar_pan_slider.setValue(50)
             self.avatar_pan_x_slider.setValue(50)
+            self.check_avatar_mirror.setChecked(False)
         self.avatar_zoom_label.setText("1.0x")
         self.update_avatar_pan_label(50)
         self.update_avatar_pan_x_label(50)
-        self._on_setting_changed()
+        self._on_avatar_detail_changed()
 
     def _reset_avatar_framing(self):
         """
-        Reverte suavemente Zoom (1.0x), Alinhamento Y (Centro) e Alinhamento X (Centro)
-        do Avatar com interpolação sub-pixel única (420ms OutQuart).
+        Reverte suavemente Zoom (1.0x), Alinhamento Y (Centro), Alinhamento X (Centro)
+        e Espelhamento do Avatar com interpolação sub-pixel única (420ms OutQuart).
         """
         self._cancel_avatar_framing_reset_anim()
 
@@ -1940,23 +2439,30 @@ class Launcher(QWidget):
             self.avatar_pan_slider.value(),
             self.avatar_pan_x_slider.value(),
         )
-        if start == (100, 50, 50):
+        mirror_on = self.check_avatar_mirror.isChecked()
+        if start == (100, 50, 50) and not mirror_on:
             return
 
-        if not self.isVisible():
+        if not self.isVisible() or start == (100, 50, 50):
             with block_signals(
                 self.avatar_zoom_slider,
                 self.avatar_pan_slider,
                 self.avatar_pan_x_slider,
+                self.check_avatar_mirror,
             ):
                 self.avatar_zoom_slider.setValue(100)
                 self.avatar_pan_slider.setValue(50)
                 self.avatar_pan_x_slider.setValue(50)
+                self.check_avatar_mirror.setChecked(False)
             self.avatar_zoom_label.setText("1.0x")
             self.update_avatar_pan_label(50)
             self.update_avatar_pan_x_label(50)
-            self._on_setting_changed()
+            self._on_avatar_detail_changed()
             return
+
+        if mirror_on:
+            with block_signals(self.check_avatar_mirror):
+                self.check_avatar_mirror.setChecked(False)
 
         self._avatar_framing_reset_start = start
         anim = QVariantAnimation(self)
@@ -1969,7 +2475,125 @@ class Launcher(QWidget):
         self._avatar_framing_reset_anim = anim
         anim.start()
 
-    def _on_avatar_preview_toggled(self, _checked):
+    # ==========================================
+    # Biblioteca e Editor Individual de Avatares
+    # ==========================================
+
+    def _populate_avatar_editor_fields(self, avatar: dict | None):
+        """Preenche os campos do editor individual (caller deve bloquear sinais)."""
+        if avatar is not None:
+            name = avatar.get("name", "")
+            av_mode = avatar.get("mode", AVATAR_MODE_DEFAULT)
+            av_size = int(avatar.get("size", 300))
+            av_zoom = int(avatar.get("zoom", 100))
+            av_pan_y = int(avatar.get("pan_y", 50))
+            av_pan_x = int(avatar.get("pan_x", 50))
+            av_mirror = bool(avatar.get("mirror", False))
+            av_b_mode = avatar.get("border_mode", AVATAR_BORDER_MODE_DEFAULT)
+            av_b_color = (
+                avatar.get("border_color", "")
+                or self.color_input.text().strip()
+                or "#5B7CFA"
+            )
+        else:
+            name = ""
+            av_mode = str(self.all_configs.get("avatar_mode", "") or "")
+            av_size = int(self.all_configs.get("avatar_size", 300))
+            av_zoom = int(self.all_configs.get("avatar_zoom", 100))
+            av_pan_y = int(self.all_configs.get("avatar_pan_y", 50))
+            av_pan_x = int(self.all_configs.get("avatar_pan_x", 50))
+            av_mirror = bool(self.all_configs.get("avatar_mirror", False))
+            av_b_mode = str(self.all_configs.get("avatar_border_mode", "") or "")
+            av_b_color = (
+                str(self.all_configs.get("avatar_border_color", "") or "")
+                or self.color_input.text().strip()
+                or "#5B7CFA"
+            )
+
+        self.avatar_name_input.setText(name)
+        self.avatar_mode_combo.setCurrentText(avatar_mode_to_ui_label(av_mode))
+        eff_mode = av_mode if av_mode in SUPPORTED_MODES else self.mode_combo.currentText()
+        min_av = min_base_size_for_mode(eff_mode, MIN_WIDGET_SIZE)
+        clamped_av_size = max(min_av, min(MAX_WIDGET_SIZE, av_size))
+        self.avatar_size_input.setText(str(clamped_av_size))
+        self.avatar_zoom_slider.setValue(av_zoom)
+        self.avatar_pan_slider.setValue(av_pan_y)
+        self.avatar_pan_x_slider.setValue(av_pan_x)
+        self.check_avatar_mirror.setChecked(av_mirror)
+        self.avatar_zoom_label.setText(f"{av_zoom / 100:.1f}x")
+        self.update_avatar_pan_label(av_pan_y)
+        self.update_avatar_pan_x_label(av_pan_x)
+        self.avatar_border_mode_combo.setCurrentText(
+            border_mode_to_ui_label(av_b_mode)
+        )
+        self.avatar_color_input.setText(av_b_color)
+        self.avatar_color_swatches.set_active_color(av_b_color)
+
+    def _sync_preview_avatar_combo(self):
+        if not hasattr(self, "preview_avatar_combo"):
+            return
+        avatars = AvatarManager.get_avatars(self.all_configs)
+        with block_signals(self.preview_avatar_combo):
+            self.preview_avatar_combo.clear()
+            if not avatars:
+                self.preview_avatar_combo.addItem("Nenhum avatar salvo", "")
+                self.preview_avatar_combo.setEnabled(False)
+                return
+            self.preview_avatar_combo.setEnabled(True)
+            selected_idx = 0
+            for idx, av in enumerate(avatars):
+                self.preview_avatar_combo.addItem(av.get("name", "Avatar"), av["id"])
+                if av["id"] == self._selected_avatar_id:
+                    selected_idx = idx
+            self.preview_avatar_combo.setCurrentIndex(selected_idx)
+
+    def _on_preview_avatar_combo_activated(self, index: int):
+        avatar_id = self.preview_avatar_combo.itemData(index)
+        if avatar_id:
+            self._on_avatar_selected(str(avatar_id))
+
+    def _refresh_avatar_gallery(self):
+        avatars = AvatarManager.get_avatars(self.all_configs)
+        self.avatar_gallery.set_avatars(
+            avatars,
+            self._selected_avatar_id,
+            global_border_color=self.color_input.text().strip() or "#5B7CFA",
+            global_border_mode=self.border_mode_combo.currentText(),
+            global_mode=self.mode_combo.currentText(),
+        )
+        self._sync_preview_avatar_combo()
+
+    def _update_avatar_border_controls(self):
+        av_mode = self._current_avatar_border_mode()
+        is_solid = av_mode == AVATAR_BORDER_MODE_SOLID
+        self._avatar_border_group.set_row_visible(
+            self.avatar_color_container, is_solid
+        )
+        if av_mode == AVATAR_BORDER_MODE_AUDIO:
+            self.avatar_border_hint.setText(
+                "Acende em verde ao falar e vermelho quando mutado neste avatar."
+            )
+        elif is_solid:
+            self.avatar_border_hint.setText(
+                "Usa uma cor fixa exclusiva quando este avatar estiver ativo."
+            )
+        else:
+            self.avatar_border_hint.setText(
+                "Herda o modo e a cor configurados na aba Aparência."
+            )
+
+    def _on_sync_avatar_live_toggled(self, *_args):
+        self.save_current_launcher_settings()
+
+    def _on_use_avatar_switch_toggled(self, checked: bool):
+        with block_signals(self.btn_preview_avatar):
+            self.btn_preview_avatar.setChecked(bool(checked))
+        self._on_avatar_preview_toggled(checked)
+        self._on_setting_changed()
+
+    def _on_avatar_preview_toggled(self, checked):
+        with block_signals(self.check_use_avatar):
+            self.check_use_avatar.setChecked(bool(checked))
         self._update_avatar_controls_visibility(animate=True)
         if self._cached_avatar_pixmap is not None:
             self.preview_label.start_crossfade()
@@ -1978,14 +2602,25 @@ class Launcher(QWidget):
                 self._cached_avatar_pixmap
             )
             self.preview_worker.set_paused(use_av, release_device=False)
+        self._sync_mic_preview_state()
         self._redraw_preview_now()
 
     def _update_avatar_controls_visibility(self, animate: bool = False):
-        use_avatar = self.btn_preview_avatar.isChecked()
-        has_avatar = bool(self.avatar_input.text().strip())
-        enabled = use_avatar and has_avatar
+        has_avatar = bool(
+            self._selected_avatar_id
+            and AvatarManager.get_avatar(self.all_configs, self._selected_avatar_id)
+        )
         do_anim = animate and self.card_avatar.isVisible()
-        self._avatar_options_group.set_enabled_animated(enabled, animate=do_anim)
+        self._avatar_options_group.set_enabled_animated(has_avatar, animate=do_anim)
+        self._avatar_border_group.set_enabled_animated(has_avatar, animate=do_anim)
+        self.btn_remove_avatar.setEnabled(has_avatar)
+        self.btn_preview_avatar.setEnabled(has_avatar)
+        self.check_use_avatar.setEnabled(has_avatar)
+        self.check_use_avatar.setToolTip(
+            ""
+            if has_avatar
+            else "Adicione pelo menos um avatar na aba Avatares para ativar"
+        )
 
     def _load_cached_avatar(self, path: str):
         path = (path or "").strip()
@@ -2000,26 +2635,245 @@ class Launcher(QWidget):
         else:
             self._cached_avatar_pixmap = None
 
-    def choose_avatar(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Escolha um Avatar", "", "Images (*.png *.jpg *.jpeg *.webp)"
+    def choose_avatars(self):
+        """Abre seletor para adicionar uma ou mais fotos à biblioteca de avatares."""
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Adicionar Avatares",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
         )
-        if not file_path:
+        if file_paths:
+            self._import_avatar_files(file_paths)
+
+    def choose_avatar(self):
+        """Compatibilidade: abre o seletor de avatares."""
+        self.choose_avatars()
+
+    def _import_avatar_files(self, file_paths: list[str]):
+        added = AvatarManager.add_avatars(
+            self.all_configs,
+            file_paths,
+            avatar_dir=self._resolve_avatar_dir(),
+        )
+        if not added:
             return
 
-        os.makedirs(AVATAR_DIR, exist_ok=True)
-        filename = os.path.basename(file_path)
-        dest_path = os.path.join(AVATAR_DIR, filename)
-        try:
-            if os.path.abspath(file_path) != os.path.abspath(dest_path):
-                shutil.copy2(file_path, dest_path)
-            self.avatar_input.setText(dest_path)
-            self._cached_avatar_path = ""
-            self._load_cached_avatar(dest_path)
-            self._update_avatar_controls_visibility(animate=True)
-            self._on_setting_changed()
-        except Exception as e:  # noqa: BLE001
-            logger.error("Erro ao copiar avatar: %s", e)
+        selected = AvatarManager.get_selected_avatar(self.all_configs)
+        self._selected_avatar_id = selected["id"] if selected is not None else ""
+        self._cached_avatar_path = ""
+        self._load_cached_avatar(selected["path"] if selected is not None else "")
+
+        with block_signals(
+            self.btn_preview_avatar,
+            self.check_use_avatar,
+            self.avatar_name_input,
+            self.avatar_mode_combo,
+            self.avatar_size_input,
+            self.avatar_zoom_slider,
+            self.avatar_pan_slider,
+            self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
+            self.avatar_border_mode_combo,
+            self.avatar_color_input,
+        ):
+            self._populate_avatar_editor_fields(selected)
+            if self._cached_avatar_pixmap is not None:
+                self.btn_preview_avatar.setChecked(True)
+                self.check_use_avatar.setChecked(True)
+
+        if self.btn_preview_avatar.isChecked() and self._cached_avatar_pixmap:
+            if self.preview_worker is not None:
+                self.preview_worker.set_paused(True, release_device=False)
+            self.preview_label.start_crossfade()
+
+        self._refresh_avatar_gallery()
+        self._update_avatar_border_controls()
+        self._update_avatar_size_bounds_hint()
+        self._update_avatar_controls_visibility(animate=True)
+        self._sync_mic_preview_state()
+        self._on_setting_changed()
+
+    def _on_avatar_selected(self, avatar_id: str):
+        if not avatar_id:
+            return
+        already_selected = avatar_id == self._selected_avatar_id
+        if already_selected and self.btn_preview_avatar.isChecked():
+            self._redraw_preview_now()
+            return
+
+        self._cancel_avatar_framing_reset_anim()
+        selected = AvatarManager.select_avatar(self.all_configs, avatar_id)
+        if selected is None:
+            return
+
+        self._selected_avatar_id = selected["id"]
+        self._load_cached_avatar(selected["path"])
+
+        with block_signals(
+            self.btn_preview_avatar,
+            self.check_use_avatar,
+            self.avatar_name_input,
+            self.avatar_mode_combo,
+            self.avatar_size_input,
+            self.avatar_zoom_slider,
+            self.avatar_pan_slider,
+            self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
+            self.avatar_border_mode_combo,
+            self.avatar_color_input,
+        ):
+            self._populate_avatar_editor_fields(selected)
+            if self._cached_avatar_pixmap is not None:
+                self.btn_preview_avatar.setChecked(True)
+                self.check_use_avatar.setChecked(True)
+
+        if self.btn_preview_avatar.isChecked() and self._cached_avatar_pixmap:
+            if self.preview_worker is not None:
+                self.preview_worker.set_paused(True, release_device=False)
+            self.preview_label.start_crossfade()
+
+        self._refresh_avatar_gallery()
+        self._update_avatar_border_controls()
+        self._update_avatar_size_bounds_hint()
+        self._update_avatar_controls_visibility(animate=True)
+        self._sync_mic_preview_state()
+        self._on_setting_changed()
+
+    def _on_avatar_remove_requested(self, avatar_id: str):
+        if not avatar_id:
+            return
+        self._cancel_avatar_framing_reset_anim()
+        removed = AvatarManager.remove_avatar(
+            self.all_configs,
+            avatar_id,
+            avatar_dir=self._resolve_avatar_dir(),
+        )
+        if not removed:
+            return
+
+        selected = AvatarManager.get_selected_avatar(self.all_configs)
+        self._selected_avatar_id = selected["id"] if selected is not None else ""
+        self._cached_avatar_path = ""
+        self._load_cached_avatar(selected["path"] if selected is not None else "")
+
+        with block_signals(
+            self.btn_preview_avatar,
+            self.check_use_avatar,
+            self.avatar_name_input,
+            self.avatar_mode_combo,
+            self.avatar_size_input,
+            self.avatar_zoom_slider,
+            self.avatar_pan_slider,
+            self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
+            self.avatar_border_mode_combo,
+            self.avatar_color_input,
+        ):
+            if selected is None:
+                self.btn_preview_avatar.setChecked(False)
+                self.check_use_avatar.setChecked(False)
+            self._populate_avatar_editor_fields(selected)
+
+        if selected is None and self.preview_worker is not None:
+            self.preview_worker.set_paused(False, release_device=False)
+
+        self._refresh_avatar_gallery()
+        self._update_avatar_border_controls()
+        self._update_avatar_size_bounds_hint()
+        self._update_avatar_controls_visibility(animate=True)
+        if self.btn_preview_avatar.isChecked() and self._cached_avatar_pixmap:
+            self.preview_label.start_crossfade()
+        self._sync_mic_preview_state()
+        self._on_setting_changed()
+
+    def _remove_selected_avatar(self):
+        if self._selected_avatar_id:
+            self._on_avatar_remove_requested(self._selected_avatar_id)
+
+    def _on_avatar_detail_changed(self, *_args):
+        """Persiste ajustes individuais no avatar selecionado e atualiza miniatura + preview."""
+        if self._selected_avatar_id:
+            av_mode = self._current_avatar_border_mode()
+            av_color = (
+                self.avatar_color_input.text().strip()
+                if av_mode == AVATAR_BORDER_MODE_SOLID
+                else ""
+            )
+            updated = AvatarManager.update_avatar(
+                self.all_configs,
+                self._selected_avatar_id,
+                name=self.avatar_name_input.text().strip(),
+                mode=self._current_avatar_mode(),
+                size=self._current_avatar_size(),
+                zoom=self.avatar_zoom_slider.value(),
+                pan_x=self.avatar_pan_x_slider.value(),
+                pan_y=self.avatar_pan_slider.value(),
+                mirror=self.check_avatar_mirror.isChecked(),
+                border_mode=av_mode,
+                border_color=av_color,
+            )
+            if updated is not None:
+                self.avatar_gallery.update_tile(
+                    updated,
+                    global_border_color=self.color_input.text().strip() or "#5B7CFA",
+                    global_border_mode=self.border_mode_combo.currentText(),
+                    global_mode=self.mode_combo.currentText(),
+                )
+                if hasattr(self, "preview_avatar_combo"):
+                    idx = self.preview_avatar_combo.findData(updated["id"])
+                    if idx != -1:
+                        self.preview_avatar_combo.setItemText(
+                            idx, updated.get("name", "Avatar")
+                        )
+        self._on_setting_changed()
+
+    def _on_avatar_name_editing_finished(self):
+        if not self._selected_avatar_id:
+            return
+        av = AvatarManager.get_avatar(self.all_configs, self._selected_avatar_id)
+        if av is not None and not self.avatar_name_input.text().strip():
+            with block_signals(self.avatar_name_input):
+                self.avatar_name_input.setText(av.get("name", "Avatar"))
+
+    def _on_avatar_border_mode_changed(self, _label: str):
+        self._update_avatar_border_controls()
+        self._sync_mic_preview_state()
+        self._on_avatar_detail_changed()
+
+    def _on_avatar_swatch_selected(self, hex_color: str):
+        self.avatar_color_input.setText(hex_color)
+        self.avatar_color_swatches.set_active_color(hex_color)
+        self._on_avatar_detail_changed()
+
+    def _on_avatar_color_text_changed(self, text: str):
+        stripped = text.strip()
+        if (
+            len(stripped) in (4, 7)
+            and stripped.startswith("#")
+            and QColor(stripped).isValid()
+        ):
+            self.avatar_color_swatches.set_active_color(stripped)
+            self._on_avatar_detail_changed()
+
+    def _on_avatar_color_input_edited(self):
+        self.avatar_color_swatches.set_active_color(
+            self.avatar_color_input.text().strip()
+        )
+        self._on_avatar_detail_changed()
+
+    def choose_avatar_color(self):
+        current_color_str = self.avatar_color_input.text().strip() or "#5B7CFA"
+        current_color = QColor(current_color_str)
+        if not current_color.isValid():
+            current_color = QColor("#5B7CFA")
+        color = QColorDialog.getColor(
+            current_color, self, "Escolha a cor da borda do avatar"
+        )
+        if color.isValid():
+            self.avatar_color_input.setText(color.name())
+            self.avatar_color_swatches.set_active_color(color.name())
+            self._on_avatar_detail_changed()
 
     def choose_color(self):
         current_color_str = self.color_input.text().strip() or "#5B7CFA"
@@ -2030,6 +2884,9 @@ class Launcher(QWidget):
         if color.isValid():
             self.color_input.setText(color.name())
             self.color_swatches.set_active_color(color.name())
+            self.avatar_gallery.refresh_global_border(
+                color.name(), self.border_mode_combo.currentText()
+            )
             self._on_setting_changed()
 
     def _on_multi_cam_toggled(self, state):
@@ -2049,17 +2906,31 @@ class Launcher(QWidget):
     def _collect_live_settings(self) -> dict:
         border_color = self.color_input.text().strip() or "#5B7CFA"
         mic_data = self.mic_combo.currentData()
+        av_border_mode = self._current_avatar_border_mode()
+        av_border_color = (
+            self.avatar_color_input.text().strip()
+            if av_border_mode == AVATAR_BORDER_MODE_SOLID
+            else ""
+        )
         return {
             "border_color": border_color,
             "border_mode": self.border_mode_combo.currentText(),
             "border_width": self.border_width_slider.value(),
             "show_border": self.check_show_border.isChecked(),
             "mirror_video": self.check_mirror.isChecked(),
-            "avatar_path": self.avatar_input.text().strip(),
+            "avatar_path": self._current_avatar_path(),
+            "selected_avatar_id": self._selected_avatar_id,
+            "avatars": AvatarManager.get_avatars(self.all_configs),
+            "sync_avatar_to_active_widget": self.check_sync_avatar_live.isChecked(),
             "use_avatar": self.btn_preview_avatar.isChecked(),
             "avatar_zoom": self.avatar_zoom_slider.value(),
             "avatar_pan_x": self.avatar_pan_x_slider.value(),
             "avatar_pan_y": self.avatar_pan_slider.value(),
+            "avatar_mirror": self.check_avatar_mirror.isChecked(),
+            "avatar_mode": self._current_avatar_mode(),
+            "avatar_size": self._current_avatar_size(),
+            "avatar_border_mode": av_border_mode,
+            "avatar_border_color": av_border_color,
             "last_camera_name": self.cam_combo.currentText(),
             "last_mode": self.mode_combo.currentText(),
             "mic_device": mic_data if mic_data is not None else -1,
@@ -2123,6 +2994,22 @@ class Launcher(QWidget):
         if not self.active_pips:
             return
         payload = self._collect_live_settings()
+        if not self.check_sync_avatar_live.isChecked():
+            for key in (
+                "avatar_path",
+                "selected_avatar_id",
+                "avatars",
+                "use_avatar",
+                "avatar_zoom",
+                "avatar_pan_x",
+                "avatar_pan_y",
+                "avatar_mirror",
+                "avatar_mode",
+                "avatar_size",
+                "avatar_border_mode",
+                "avatar_border_color",
+            ):
+                payload.pop(key, None)
         payload["target_cam_index"] = self.cam_combo.currentData()
         payload["zoom"] = self.zoom_slider.value()
         payload["pan_x"] = self.pan_x_slider.value()
@@ -2177,8 +3064,28 @@ class Launcher(QWidget):
     # Preview Assíncrono (CameraWorker + Avatar Cache)
     # ==========================================
 
+    def _get_effective_preview_mode(self) -> str:
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+        ):
+            av_mode = self._current_avatar_mode()
+            if av_mode in SUPPORTED_MODES:
+                return av_mode
+        return self.mode_combo.currentText()
+
+    def _get_effective_preview_border_mode(self) -> str:
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+        ):
+            av_mode = self._current_avatar_border_mode()
+            if av_mode in (AVATAR_BORDER_MODE_SOLID, AVATAR_BORDER_MODE_AUDIO):
+                return av_mode
+        return self.border_mode_combo.currentText()
+
     def _get_effective_preview_border_color(self) -> str:
-        if self.border_mode_combo.currentText() == "Sinalizador de Áudio":
+        if self._get_effective_preview_border_mode() == AVATAR_BORDER_MODE_AUDIO:
             if self.check_mic_muted.isChecked():
                 return "#e74c3c"
             return (
@@ -2186,21 +3093,37 @@ class Launcher(QWidget):
                 if self._current_mic_level > self.mic_level_threshold
                 else "#2d2d2d"
             )
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+            and self._current_avatar_border_mode() == AVATAR_BORDER_MODE_SOLID
+        ):
+            av_color = self.avatar_color_input.text().strip()
+            if av_color:
+                return av_color
         return self.color_input.text().strip() or "#5B7CFA"
+
+    def _get_effective_preview_size(self) -> int:
+        mode = self._get_effective_preview_mode()
+        min_s = min_base_size_for_mode(mode, MIN_WIDGET_SIZE)
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_pixmap is not None
+            and self._selected_avatar_id
+        ):
+            return max(min_s, self._current_avatar_size())
+        try:
+            return max(min_s, min(MAX_WIDGET_SIZE, int(self.size_input.text())))
+        except (ValueError, TypeError):
+            return max(min_s, 300)
 
     def _get_preview_render_size(self) -> tuple[int, int, bool]:
         """
         Retorna (w, h, is_clamped) da pré-visualização refletindo o Tamanho Base real,
         limitado ao espaço disponível no palco para nunca estourar a interface.
         """
-        mode = self.mode_combo.currentText()
-        min_s = min_base_size_for_mode(mode, MIN_WIDGET_SIZE)
-        try:
-            base_size = max(
-                min_s, min(MAX_WIDGET_SIZE, int(self.size_input.text()))
-            )
-        except (ValueError, TypeError):
-            base_size = max(min_s, 300)
+        mode = self._get_effective_preview_mode()
+        base_size = self._get_effective_preview_size()
 
         avail_w = max(120, self.preview_label.width() - 8)
         avail_h = max(120, self.preview_label.height() - 8)
@@ -2210,10 +3133,22 @@ class Launcher(QWidget):
         )
         return p_w, p_h, (p_w < real_w or p_h < real_h)
 
+    def _get_camera_preview_render_size(self) -> tuple[int, int]:
+        """Retorna as dimensões (w, h) da câmera no palco, independente do avatar ativo."""
+        mode = self.mode_combo.currentText()
+        min_s = min_base_size_for_mode(mode, MIN_WIDGET_SIZE)
+        try:
+            base_size = max(min_s, min(MAX_WIDGET_SIZE, int(self.size_input.text())))
+        except (ValueError, TypeError):
+            base_size = max(min_s, 300)
+        avail_w = max(120, self.preview_label.width() - 8)
+        avail_h = max(120, self.preview_label.height() - 8)
+        return compute_preview_dimensions(avail_w, avail_h, mode, base_size=base_size)
+
     def _push_preview_params(self):
         if self.preview_worker is None:
             return
-        p_w, p_h, _ = self._get_preview_render_size()
+        p_w, p_h = self._get_camera_preview_render_size()
         self.preview_worker.update_params(
             zoom=self.zoom_slider.value(),
             pan_x=self.pan_x_slider.value(),
@@ -2235,7 +3170,6 @@ class Launcher(QWidget):
         self.stop_preview()
 
         cam_idx = self.cam_combo.currentData()
-        p_w, p_h, _ = self._get_preview_render_size()
 
         use_avatar = self.btn_preview_avatar.isChecked() and bool(
             self._cached_avatar_pixmap
@@ -2244,13 +3178,14 @@ class Launcher(QWidget):
             self._redraw_preview_now()
 
         if cam_idx is not None and cam_idx != -1:
+            cam_w, cam_h = self._get_camera_preview_render_size()
             self.preview_worker = CameraWorker(
                 cam_index=cam_idx,
                 zoom=self.zoom_slider.value(),
                 pan_x=self.pan_x_slider.value(),
                 pan_y=self.pan_slider.value(),
-                target_w=p_w,
-                target_h=p_h,
+                target_w=cam_w,
+                target_h=cam_h,
                 mirror=self.check_mirror.isChecked(),
                 fps=30,
             )
@@ -2284,7 +3219,7 @@ class Launcher(QWidget):
 
     def _paint_preview_image(self, qimage: QImage):
         mode = self.mode_combo.currentText()
-        p_w, p_h, _ = self._get_preview_render_size()
+        p_w, p_h = self._get_camera_preview_render_size()
         border_color = self._get_effective_preview_border_color()
         border_width = max(2.0, self.border_width_slider.value() * 0.75)
         show_border = self.check_show_border.isChecked()
@@ -2302,10 +3237,10 @@ class Launcher(QWidget):
         self.preview_label.setPixmap(pixmap)
 
     def _redraw_preview_now(self):
-        mode = self.mode_combo.currentText()
+        mode = self._get_effective_preview_mode()
         p_w, p_h, _ = self._get_preview_render_size()
         use_avatar = self.btn_preview_avatar.isChecked()
-        avatar_path = self.avatar_input.text().strip()
+        avatar_path = self._current_avatar_path()
         if avatar_path != self._cached_avatar_path:
             self._load_cached_avatar(avatar_path)
 
@@ -2317,12 +3252,14 @@ class Launcher(QWidget):
             av_zoom = self.avatar_zoom_slider.value()
             av_pan_x = self.avatar_pan_x_slider.value()
             av_pan_y = self.avatar_pan_slider.value()
+            av_mirror = self.check_avatar_mirror.isChecked()
 
             render_key = (
                 self._cached_avatar_path,
                 av_zoom,
                 av_pan_x,
                 av_pan_y,
+                av_mirror,
                 p_w,
                 p_h,
                 mode,
@@ -2341,6 +3278,7 @@ class Launcher(QWidget):
                     av_pan_y,
                     p_w,
                     p_h,
+                    mirror=av_mirror,
                 )
                 self._cached_avatar_rendered = VideoProcessor.create_masked_pixmap(
                     qimage,
@@ -2358,6 +3296,10 @@ class Launcher(QWidget):
         elif self._last_preview_image is not None:
             self._set_status_pill("● AO VIVO", COLORS["success"])
             self._paint_preview_image(self._last_preview_image)
+        elif self.cam_combo.currentData() in (None, -1):
+            self._set_status_pill("● SEM CÂMERA", COLORS["text_muted"])
+            self.preview_label.setPixmap(QPixmap())
+            self.preview_label.setText("Nenhuma câmera disponível")
 
     # ==========================================
     # Eventos de Tela e System Tray
@@ -2366,8 +3308,9 @@ class Launcher(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         apply_windows_dark_titlebar(self)
-        if self.tray_icon is not None:
+        if self.tray_icon is not None and not self._has_locked_pip():
             self.tray_icon.hide()
+        self._sync_active_pips_ui()
         # Contorna bug do qwindows (SW_SHOWDEFAULT herdando SW_SHOWMAXIMIZED ao exibir/reexibir)
         # no próximo ciclo do event loop, sem interferir na composição inicial do DWM
         QTimer.singleShot(0, self._apply_saved_window_geometry)
@@ -2470,6 +3413,15 @@ class Launcher(QWidget):
             if self.tray_icon is not None:
                 self.tray_icon.show()
         else:
+            for pip in list(self.active_pips):
+                try:
+                    pip.close()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            self.active_pips.clear()
+            SharedAudioManager.stop_all()
+            if hasattr(self, "hotkey_manager"):
+                self.hotkey_manager.cleanup()
             if self.tray_icon is not None:
                 self.tray_icon.hide()
             super().closeEvent(event)
@@ -2523,12 +3475,82 @@ class Launcher(QWidget):
             except RuntimeError:
                 pass
 
+    def _get_click_through_hotkey_display(self) -> str:
+        hotkeys = self.all_configs.get("hotkeys", DEFAULT_HOTKEYS)
+        raw = hotkeys.get("toggle_click_through", "alt+l") if isinstance(hotkeys, dict) else "alt+l"
+        return format_hotkey_display(raw) if raw else ""
+
+    def _has_locked_pip(self) -> bool:
+        for pip in list(self.active_pips):
+            try:
+                if getattr(pip, "click_through", False):
+                    return True
+            except RuntimeError:
+                pass
+        return False
+
+    def _sync_active_pips_ui(self):
+        has_pips = bool(self.active_pips)
+        has_locked = self._has_locked_pip()
+        hk_disp = self._get_click_through_hotkey_display()
+        if hasattr(self, "btn_unlock_click_through"):
+            label = (
+                f"Destravar Click-Through ({hk_disp})"
+                if hk_disp
+                else "Destravar Click-Through"
+            )
+            self.btn_unlock_click_through.setText(label)
+            self.btn_unlock_click_through.setVisible(has_locked)
+        if hasattr(self, "btn_close_pips"):
+            self.btn_close_pips.setText(
+                "Fechar Câmeras Ativas"
+                if len(self.active_pips) > 1
+                else "Fechar Câmera Ativa"
+            )
+            self.btn_close_pips.setVisible(has_pips)
+        if self.tray_icon is not None:
+            self.tray_icon.set_click_through_state(has_locked, hk_disp)
+
+    def on_pip_click_through_changed(self, pip_obj):
+        """Sincroniza bandeja, notificação e botão de destravar quando Click-Through muda."""
+        self._sync_active_pips_ui()
+        if getattr(pip_obj, "click_through", False) and self.tray_icon is not None:
+            self.tray_icon.show()
+            self.tray_icon.notify_click_through(
+                True, self._get_click_through_hotkey_display()
+            )
+
+    def unlock_all_click_through(self):
+        """Desativa o modo Click-Through em todos os widgets ativos travados."""
+        for pip in list(self.active_pips):
+            try:
+                if getattr(pip, "click_through", False):
+                    pip.toggle_click_through()
+            except RuntimeError:
+                pass
+        self._sync_active_pips_ui()
+
+    def close_all_pips(self):
+        """Fecha todos os widgets flutuantes ativos e restaura a pré-visualização."""
+        for pip in list(self.active_pips):
+            try:
+                pip.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        self.active_pips.clear()
+        self._sync_active_pips_ui()
+        if self.isVisible():
+            self.restart_preview()
+        else:
+            self.restore_from_tray()
+
     def _tray_toggle_click_through(self):
         for pip in list(self.active_pips):
             try:
                 pip.toggle_click_through()
             except RuntimeError:
                 pass
+        self._sync_active_pips_ui()
 
     def quit_application(self):
         for pip in list(self.active_pips):
@@ -2569,6 +3591,7 @@ class Launcher(QWidget):
         if pip_obj in self.active_pips:
             logger.info("Removendo câmera %s da lista ativa.", pip_obj.cam_index)
             self.active_pips.remove(pip_obj)
+        self._sync_active_pips_ui()
         self.preview_label.clear()
         if self.isVisible():
             available = self._get_available_cameras()
@@ -2597,9 +3620,15 @@ class Launcher(QWidget):
             self.check_show_border,
             self.border_width_slider,
             self.btn_preview_avatar,
+            self.check_use_avatar,
+            self.avatar_mode_combo,
+            self.avatar_size_input,
             self.avatar_zoom_slider,
             self.avatar_pan_slider,
             self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
+            self.avatar_border_mode_combo,
+            self.avatar_color_input,
         ):
             self.cam_combo.setCurrentIndex(combo_idx)
             try:
@@ -2616,12 +3645,30 @@ class Launcher(QWidget):
             bw = int(pip_obj.border_width)
             self.border_width_slider.setValue(bw)
             self.border_width_label.setText(f"{bw}px")
-            self.avatar_input.setText(pip_obj.avatar_path)
+            self._load_cached_avatar(pip_obj.avatar_path)
             self.btn_preview_avatar.setChecked(pip_obj.use_avatar)
+            self.check_use_avatar.setChecked(pip_obj.use_avatar)
+            self.avatar_mode_combo.setCurrentText(
+                avatar_mode_to_ui_label(str(getattr(pip_obj, "avatar_mode", "") or ""))
+            )
+            av_sz = getattr(pip_obj, "avatar_size", None)
+            if isinstance(av_sz, int):
+                self.avatar_size_input.setText(str(av_sz))
             self.avatar_zoom_slider.setValue(pip_obj.avatar_zoom)
             self.avatar_zoom_label.setText(f"{pip_obj.avatar_zoom / 100:.1f}x")
             self.avatar_pan_slider.setValue(pip_obj.avatar_pan_y)
             self.avatar_pan_x_slider.setValue(pip_obj.avatar_pan_x)
+            self.check_avatar_mirror.setChecked(
+                bool(getattr(pip_obj, "avatar_mirror", False))
+            )
+            av_b_mode = str(getattr(pip_obj, "avatar_border_mode", "") or "")
+            av_b_color = str(getattr(pip_obj, "avatar_border_color", "") or "")
+            self.avatar_border_mode_combo.setCurrentText(
+                border_mode_to_ui_label(av_b_mode)
+            )
+            if av_b_color:
+                self.avatar_color_input.setText(av_b_color)
+                self.avatar_color_swatches.set_active_color(av_b_color)
             self.update_avatar_pan_label(pip_obj.avatar_pan_y)
             self.update_avatar_pan_x_label(pip_obj.avatar_pan_x)
             try:
@@ -2634,6 +3681,8 @@ class Launcher(QWidget):
             self.update_pan_label(pip_obj.pan_y)
             self.update_pan_x_label(pip_obj.pan_x)
 
+        self._update_avatar_border_controls()
+        self._refresh_avatar_gallery()
         self._sync_live_preview_chrome()
         self.restart_preview()
 
@@ -2675,13 +3724,36 @@ class Launcher(QWidget):
 
         self.save_current_launcher_settings()
 
-        w, h = compute_dimensions(size, mode)
-        own_cfg = self.config_manager.configs.get(mode_key, {})
+        use_avatar_default = self.btn_preview_avatar.isChecked()
+        av_mode = self._current_avatar_mode()
+        av_size = (
+            self._current_avatar_size() if self._selected_avatar_id else None
+        )
+        eff_mode = (
+            av_mode
+            if (use_avatar_default and av_mode in SUPPORTED_MODES)
+            else mode
+        )
+        eff_mode_key = f"{cam_name}_{eff_mode}"
+        initial_base = (
+            av_size if (use_avatar_default and av_size is not None) else size
+        )
+        eff_size = max(min_base_size_for_mode(eff_mode, MIN_WIDGET_SIZE), initial_base)
+        w, h = compute_dimensions(eff_size, eff_mode)
+        own_cfg = self.config_manager.configs.get(
+            eff_mode_key, self.config_manager.configs.get(mode_key, {})
+        )
         pos_x, pos_y = get_valid_window_pos(
             own_cfg.get("x"), own_cfg.get("y"), w, h
         )
 
         mic_data = self.mic_combo.currentData()
+        av_border_mode = self._current_avatar_border_mode()
+        av_border_color = (
+            self.avatar_color_input.text().strip()
+            if av_border_mode == AVATAR_BORDER_MODE_SOLID
+            else ""
+        )
         self.pip = PipCameraWidget(
             size_val=size,
             cam_index=cam_idx,
@@ -2694,8 +3766,9 @@ class Launcher(QWidget):
             pan_x=self.pan_x_slider.value(),
             pan_y=self.pan_slider.value(),
             border_color=self.color_input.text().strip() or "#5B7CFA",
-            avatar_path=self.avatar_input.text().strip(),
-            use_avatar_default=self.btn_preview_avatar.isChecked(),
+            avatar_path=self._current_avatar_path(),
+            avatar_id=self._selected_avatar_id,
+            use_avatar_default=use_avatar_default,
             border_mode=self.border_mode_combo.currentText(),
             mic_device=mic_data if mic_data is not None else -1,
             starts_muted=self.check_mic_muted.isChecked(),
@@ -2704,6 +3777,11 @@ class Launcher(QWidget):
             avatar_zoom=self.avatar_zoom_slider.value(),
             avatar_pan_x=self.avatar_pan_x_slider.value(),
             avatar_pan_y=self.avatar_pan_slider.value(),
+            avatar_mirror=self.check_avatar_mirror.isChecked(),
+            avatar_mode=av_mode,
+            avatar_size=av_size,
+            avatar_border_mode=av_border_mode,
+            avatar_border_color=av_border_color,
             cam_name=cam_name,
             border_width=self.border_width_slider.value(),
             mirror_video=self.check_mirror.isChecked(),
@@ -2718,6 +3796,7 @@ class Launcher(QWidget):
 
         self.active_pips.append(self.pip)
         self.pip.show()
+        self._sync_active_pips_ui()
 
         if is_multi:
             available = self._get_available_cameras()

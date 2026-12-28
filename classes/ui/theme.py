@@ -269,6 +269,11 @@ def get_app_stylesheet() -> str:
     QLineEdit:focus, QComboBox:focus, QComboBox:on {{
         border: 1px solid {c["accent"]};
     }}
+    QLineEdit:disabled, QComboBox:disabled {{
+        background-color: #1A1E2B;
+        color: {c["text_muted"]};
+        border: 1px solid rgba(255, 255, 255, 0.04);
+    }}
     QComboBox::drop-down {{
         subcontrol-origin: padding;
         subcontrol-position: top right;

@@ -5,9 +5,15 @@ from PyQt6.QtGui import QAction, QGuiApplication, QImage, QPixmap
 from PyQt6.QtWidgets import QLabel, QWidget
 
 from classes.core.audio_analyzer import SharedAudioManager
+from classes.core.avatar_manager import (
+    AVATAR_BORDER_MODE_AUDIO,
+    AVATAR_BORDER_MODE_SOLID,
+    AvatarManager,
+)
 from classes.core.camera_worker import CameraWorker
 from classes.core.config_manager import ConfigManager
 from classes.core.device_manager import DeviceManager
+from classes.core.hotkey_manager import format_hotkey_display
 from classes.core.video_processor import (
     SUPPORTED_MODES,
     VideoProcessor,
@@ -20,7 +26,7 @@ from classes.ui.floating_toolbar import FloatingToolbar
 from classes.ui.icons import get_icon
 from classes.ui.modern_widgets import SmoothMenu
 from classes.ui.theme import COLORS
-from utils.functions import get_valid_window_pos
+from utils.functions import IS_MACOS, get_valid_window_pos
 from utils.logger import get_logger
 
 logger = get_logger("pip_widget")
@@ -53,6 +59,7 @@ class PipCameraWidget(QWidget):
         pan_y=50,
         border_color="#4d6fc4",
         avatar_path="",
+        avatar_id="",
         use_avatar_default=False,
         border_mode="Cor Sólida",
         mic_device=-1,
@@ -62,6 +69,11 @@ class PipCameraWidget(QWidget):
         avatar_zoom=100,
         avatar_pan_x=50,
         avatar_pan_y=50,
+        avatar_mirror=False,
+        avatar_mode="",
+        avatar_size=None,
+        avatar_border_mode="",
+        avatar_border_color="",
         cam_name="",
         border_width=6.0,
         mirror_video=True,
@@ -78,10 +90,11 @@ class PipCameraWidget(QWidget):
         self.launcher = launcher
         self.config_manager = ConfigManager()
 
-        self.mode = mode
-        self.mode_key = mode_key
-        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
-        self.base_width = max(min_base, min(MAX_WIDGET_SIZE, int(size_val)))
+        self._global_mode = mode
+        self._global_size = int(size_val)
+        self._global_border_color = border_color or "#4d6fc4"
+        self._global_border_mode = border_mode
+
         self.cam_index = cam_index
         self.cam_name = cam_name or (
             mode_key.rsplit("_", 1)[0] if "_" in mode_key else ""
@@ -93,15 +106,22 @@ class PipCameraWidget(QWidget):
         self.mirror_video = bool(mirror_video)
 
         self.avatar_path = avatar_path
+        self.avatar_id = str(avatar_id or "").strip()
         self.avatar_zoom = int(avatar_zoom)
         self.avatar_pan_x = int(avatar_pan_x)
         self.avatar_pan_y = int(avatar_pan_y)
+        self.avatar_mirror = bool(avatar_mirror)
+        self.avatar_mode = str(avatar_mode or "").strip()
+        self.avatar_size: int | None = (
+            max(MIN_WIDGET_SIZE, min(MAX_WIDGET_SIZE, int(avatar_size)))
+            if avatar_size is not None
+            else None
+        )
+        self.avatar_border_mode = str(avatar_border_mode or "").strip()
+        self.avatar_border_color = str(avatar_border_color or "").strip()
         self.use_avatar = False
 
-        self.border_color = border_color or "#4d6fc4"
-        self.current_border_color = self.border_color
         self.border_width = float(border_width)
-        self.border_mode = border_mode
         self.show_border = bool(show_border)
 
         self.hide_toolbar_flag = bool(hide_toolbar)
@@ -142,6 +162,50 @@ class PipCameraWidget(QWidget):
 
         self._load_avatar_pixmap(self.avatar_path, allow_default=use_avatar_default)
 
+        # Define estado ativo inicial do widget (se iniciado em modo avatar, adota o perfil do avatar
+        # e o mantém estável caso o usuário apenas alterne para a webcam)
+        self._using_avatar_custom_mode = bool(
+            self.use_avatar and self.avatar_pixmap and self.avatar_mode in SUPPORTED_MODES
+        )
+        self._using_avatar_custom_size = bool(
+            self.use_avatar and self.avatar_pixmap and self.avatar_size is not None
+        )
+        self._using_avatar_custom_border = bool(
+            self.use_avatar
+            and self.avatar_pixmap
+            and self.avatar_border_mode
+            in (AVATAR_BORDER_MODE_SOLID, AVATAR_BORDER_MODE_AUDIO)
+        )
+        self._last_synced_use_avatar = self.use_avatar
+
+        self.mode = self.avatar_mode if self._using_avatar_custom_mode else mode
+        self.mode_key = (
+            f"{self.cam_name}_{self.mode}" if self.cam_name else mode_key
+        )
+        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+        initial_size = (
+            self.avatar_size
+            if (self._using_avatar_custom_size and self.avatar_size is not None)
+            else int(size_val)
+        )
+        self.base_width = max(min_base, min(MAX_WIDGET_SIZE, int(initial_size)))
+
+        self.border_mode = (
+            self.avatar_border_mode
+            if self._using_avatar_custom_border
+            else self._global_border_mode
+        )
+        self.border_color = (
+            self.avatar_border_color
+            if (
+                self._using_avatar_custom_border
+                and self.avatar_border_mode == AVATAR_BORDER_MODE_SOLID
+                and self.avatar_border_color
+            )
+            else self._global_border_color
+        )
+        self.current_border_color = self.border_color
+
         self.target_pos = QPoint(int(pos_x), int(pos_y))
         self.old_pos: QPoint | None = None
         self._initializing = True
@@ -150,6 +214,8 @@ class PipCameraWidget(QWidget):
         # Sessão de Configuração da Janela
         # ==========================================
         self._apply_window_flags()
+        if IS_MACOS:
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -180,7 +246,11 @@ class PipCameraWidget(QWidget):
         self.controls_container.update_tooltips(self.config_manager.get("hotkeys", {}))
         self.controls_container.hide()
 
-        self.curr_w, self.curr_h = compute_dimensions(self.base_width, self.mode)
+        eff_mode = self._effective_mode()
+        self.curr_w, self.curr_h = compute_dimensions(
+            max(min_base_size_for_mode(eff_mode, MIN_WIDGET_SIZE), self.base_width),
+            eff_mode,
+        )
         self.update_ui_geometry()
         self._recompute_border_color()
         self._sync_toolbar_states()
@@ -188,8 +258,7 @@ class PipCameraWidget(QWidget):
         # ==========================================
         # Áudio Compartilhado e Captura Assíncrona
         # ==========================================
-        if self.border_mode == "Sinalizador de Áudio" and self.mic_device != -1:
-            self._attach_audio()
+        self._sync_audio_attachment()
 
         self.camera_worker = CameraWorker(
             cam_index=self.cam_index,
@@ -353,9 +422,31 @@ class PipCameraWidget(QWidget):
     # Sessão de Renderização (Vídeo e Avatar Cacheado)
     # ==========================================
 
+    def _effective_mode(self) -> str:
+        """Retorna o formato geométrico ativo deste widget."""
+        return self.mode
+
+    def _effective_border_mode(self) -> str:
+        """Retorna o modo de borda ativo deste widget."""
+        return self.border_mode
+
+    def _effective_border_color(self) -> str:
+        """Retorna a cor de borda ativa deste widget no modo Cor Sólida."""
+        return self.border_color
+
+    def _sync_audio_attachment(self):
+        """Anexa ou libera o AudioAnalyzer compartilhado conforme o modo de borda efetivo."""
+        if (
+            self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO
+            and self.mic_device != -1
+        ):
+            self._attach_audio()
+        else:
+            self._detach_audio()
+
     def _recompute_border_color(self) -> bool:
         """Recalcula a cor efetiva da borda; retorna True se a cor mudou."""
-        if self.border_mode == "Sinalizador de Áudio":
+        if self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO:
             if self.is_mic_muted:
                 new_color = "#e74c3c"
             else:
@@ -363,7 +454,7 @@ class PipCameraWidget(QWidget):
                     "#2ecc71" if self.audio_level > self.audio_threshold else "#2d2d2d"
                 )
         else:
-            new_color = self.border_color
+            new_color = self._effective_border_color()
 
         changed = new_color != self.current_border_color
         self.current_border_color = new_color
@@ -373,7 +464,7 @@ class PipCameraWidget(QWidget):
         self.controls_container.update_states(
             is_mic_muted=self.is_mic_muted,
             use_avatar=self.use_avatar,
-            is_audio_mode=(self.border_mode == "Sinalizador de Áudio"),
+            is_audio_mode=(self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO),
             show_border=self.show_border,
         )
 
@@ -432,6 +523,7 @@ class PipCameraWidget(QWidget):
             self._crossfade_from is not None
             and not self._crossfade_from.isNull()
             and self._crossfade_progress < 1.0
+            and self._crossfade_from.size() == pixmap.size()
         ):
             display = blend_pixmaps(
                 self._crossfade_from, pixmap, self._crossfade_progress
@@ -466,7 +558,7 @@ class PipCameraWidget(QWidget):
             qimage,
             self.curr_w,
             self.curr_h,
-            self.mode,
+            self._effective_mode(),
             self.current_border_color,
             border_width=self.border_width,
             show_border=self.show_border,
@@ -478,19 +570,24 @@ class PipCameraWidget(QWidget):
         if not self.use_avatar or not self.avatar_pixmap:
             return
 
+        eff_mode = self._effective_mode()
         cache_key = (
             self.avatar_path,
             self.avatar_zoom,
             self.avatar_pan_x,
             self.avatar_pan_y,
+            self.avatar_mirror,
             self.curr_w,
             self.curr_h,
-            self.mode,
+            eff_mode,
             self.current_border_color,
             self.border_width,
             self.show_border,
         )
-        if cache_key == self._avatar_cache_key and self._avatar_cached_pixmap is not None:
+        if (
+            cache_key == self._avatar_cache_key
+            and self._avatar_cached_pixmap is not None
+        ):
             self._present_pixmap(self._avatar_cached_pixmap)
             return
 
@@ -501,12 +598,13 @@ class PipCameraWidget(QWidget):
             self.avatar_pan_y,
             self.curr_w,
             self.curr_h,
+            mirror=self.avatar_mirror,
         )
         pixmap = VideoProcessor.create_masked_pixmap(
             qimage,
             self.curr_w,
             self.curr_h,
-            self.mode,
+            eff_mode,
             self.current_border_color,
             border_width=self.border_width,
             show_border=self.show_border,
@@ -541,10 +639,30 @@ class PipCameraWidget(QWidget):
     def apply_live_settings(self, settings: dict):
         """
         Aplica alterações feitas no Launcher em tempo real no widget aberto,
-        sem necessidade de fechar e reabrir a câmera.
+        alterando apenas o que o usuário efetivamente mudou.
         """
+        prev_mode = self.mode
+
         if "border_color" in settings:
-            self.border_color = settings["border_color"] or "#4d6fc4"
+            new_global_color = settings["border_color"] or "#4d6fc4"
+            if new_global_color != self._global_border_color:
+                self._global_border_color = new_global_color
+                if not self._using_avatar_custom_border:
+                    self.border_color = new_global_color
+        if "border_mode" in settings:
+            new_global_bmode = settings["border_mode"] or "Cor Sólida"
+            if new_global_bmode != self._global_border_mode:
+                self._global_border_mode = new_global_bmode
+                if not self._using_avatar_custom_border:
+                    self.border_mode = new_global_bmode
+        if "last_mode" in settings and settings["last_mode"] in SUPPORTED_MODES:
+            new_global_mode = settings["last_mode"]
+            if new_global_mode != self._global_mode:
+                self._global_mode = new_global_mode
+                if not self._using_avatar_custom_mode:
+                    self.mode = new_global_mode
+                    if self.cam_name:
+                        self.mode_key = f"{self.cam_name}_{self.mode}"
         if "border_width" in settings:
             self.border_width = float(settings["border_width"])
         if "show_border" in settings:
@@ -565,24 +683,163 @@ class PipCameraWidget(QWidget):
                 )
         if "hotkey_focus_only" in settings:
             self.hotkey_focus_only = bool(settings["hotkey_focus_only"])
+        if "mic_device" in settings and settings["mic_device"] is not None:
+            self.mic_device = int(settings["mic_device"])
         if "audio_sensitivity" in settings:
             self.audio_sensitivity = float(settings["audio_sensitivity"])
             SharedAudioManager.set_sensitivity(self.audio_sensitivity)
         if "audio_threshold" in settings:
             self.audio_threshold = float(settings["audio_threshold"])
+
+        avatar_switched = False
+        source_toggled = False
+        prev_pix = None
         if "avatar_path" in settings and settings["avatar_path"] != self.avatar_path:
+            if self.use_avatar:
+                prev_pix = self.video_label.pixmap()
+                if prev_pix.isNull() and self._current_pixmap is not None:
+                    prev_pix = self._current_pixmap
+            was_using_avatar = self.use_avatar
             self._load_avatar_pixmap(settings["avatar_path"])
+            if "selected_avatar_id" in settings:
+                self.avatar_id = str(settings["selected_avatar_id"] or "").strip()
+            if was_using_avatar and self.avatar_pixmap is not None:
+                self.use_avatar = True
+                avatar_switched = True
+            elif was_using_avatar and self.avatar_pixmap is None:
+                self.use_avatar = False
+                self._last_synced_use_avatar = False
+                self.camera_worker.set_paused(False, release_device=False)
+        elif "selected_avatar_id" in settings and not self.avatar_id:
+            self.avatar_id = str(settings["selected_avatar_id"] or "").strip()
+
+        if "use_avatar" in settings:
+            desired_use_avatar = bool(settings["use_avatar"])
+            if desired_use_avatar != self._last_synced_use_avatar:
+                self._last_synced_use_avatar = desired_use_avatar
+                if desired_use_avatar and self.avatar_pixmap and not self.use_avatar:
+                    if prev_pix is None:
+                        prev_pix = self.video_label.pixmap()
+                        if prev_pix.isNull() and self._current_pixmap is not None:
+                            prev_pix = self._current_pixmap
+                    self.use_avatar = True
+                    source_toggled = True
+                    self._pending_camera_crossfade = False
+                    self.camera_worker.set_paused(
+                        True,
+                        release_device=not self.keep_camera_on_avatar,
+                        release_delay_s=0.0 if self.keep_camera_on_avatar else 10.0,
+                    )
+                elif not desired_use_avatar and self.use_avatar:
+                    if prev_pix is None:
+                        prev_pix = self.video_label.pixmap()
+                        if prev_pix.isNull() and self._current_pixmap is not None:
+                            prev_pix = self._current_pixmap
+                    self.use_avatar = False
+                    source_toggled = True
+                    self.camera_worker.set_paused(False, release_device=False)
+
         if "avatar_zoom" in settings:
             self.avatar_zoom = int(settings["avatar_zoom"])
         if "avatar_pan_x" in settings:
             self.avatar_pan_x = int(settings["avatar_pan_x"])
         if "avatar_pan_y" in settings:
             self.avatar_pan_y = int(settings["avatar_pan_y"])
+        if "avatar_mirror" in settings:
+            self.avatar_mirror = bool(settings["avatar_mirror"])
+
+        av_mode_changed = False
+        if "avatar_mode" in settings:
+            new_av_mode = str(settings["avatar_mode"] or "").strip()
+            if new_av_mode != self.avatar_mode:
+                self.avatar_mode = new_av_mode
+                av_mode_changed = True
+
+        av_size_changed = False
+        if "avatar_size" in settings and settings["avatar_size"] is not None:
+            new_av_size = max(
+                MIN_WIDGET_SIZE, min(MAX_WIDGET_SIZE, int(settings["avatar_size"]))
+            )
+            if new_av_size != self.avatar_size:
+                self.avatar_size = new_av_size
+                av_size_changed = True
+
+        av_border_changed = False
+        if "avatar_border_mode" in settings:
+            new_av_bmode = str(settings["avatar_border_mode"] or "").strip()
+            if new_av_bmode != self.avatar_border_mode:
+                self.avatar_border_mode = new_av_bmode
+                av_border_changed = True
+        if "avatar_border_color" in settings:
+            new_av_bcolor = str(settings["avatar_border_color"] or "").strip()
+            if new_av_bcolor != self.avatar_border_color:
+                self.avatar_border_color = new_av_bcolor
+                av_border_changed = True
+
+        # Aplica mudanças de shape/tamanho/borda do avatar somente quando o usuário troca de avatar
+        # ou edita explicitamente o avatar enquanto ele está ativo no widget
+        avatar_size_applied = False
+        if self.use_avatar and self.avatar_pixmap:
+            if avatar_switched or av_mode_changed:
+                if self.avatar_mode in SUPPORTED_MODES:
+                    self._using_avatar_custom_mode = True
+                    self.mode = self.avatar_mode
+                else:
+                    self._using_avatar_custom_mode = False
+                    self.mode = self._global_mode
+                if self.cam_name:
+                    self.mode_key = f"{self.cam_name}_{self.mode}"
+
+            if (avatar_switched or av_size_changed) and self.avatar_size is not None:
+                self._using_avatar_custom_size = True
+                min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+                clamped_av_size = max(min_base, min(MAX_WIDGET_SIZE, self.avatar_size))
+                if clamped_av_size != self.base_width:
+                    self.base_width = clamped_av_size
+                    avatar_size_applied = True
+
+            if avatar_switched or av_border_changed:
+                if self.avatar_border_mode in (
+                    AVATAR_BORDER_MODE_SOLID,
+                    AVATAR_BORDER_MODE_AUDIO,
+                ):
+                    self._using_avatar_custom_border = True
+                    self.border_mode = self.avatar_border_mode
+                    if (
+                        self.avatar_border_mode == AVATAR_BORDER_MODE_SOLID
+                        and self.avatar_border_color
+                    ):
+                        self.border_color = self.avatar_border_color
+                    else:
+                        self.border_color = self._global_border_color
+                else:
+                    self._using_avatar_custom_border = False
+                    self.border_mode = self._global_border_mode
+                    self.border_color = self._global_border_color
+
         if "hotkeys" in settings:
             self.controls_container.update_tooltips(settings["hotkeys"])
 
+        self._sync_audio_attachment()
+        shape_changed = self.mode != prev_mode
+        if (
+            (avatar_switched or source_toggled)
+            and not shape_changed
+            and not avatar_size_applied
+            and prev_pix is not None
+            and not prev_pix.isNull()
+        ):
+            if self.use_avatar or (
+                self.keep_camera_on_avatar and self._last_video_image is not None
+            ):
+                self._start_crossfade(prev_pix)
+            elif self.isVisible():
+                self._cancel_crossfade()
+                self._crossfade_from = prev_pix.copy()
+                self._pending_camera_crossfade = True
+
         # Zoom/pan/tamanho da câmera só se aplicam se for a mesma câmera selecionada no Launcher
-        size_changed = False
+        size_changed = shape_changed or avatar_size_applied
         if settings.get("target_cam_index") == self.cam_index:
             if "zoom" in settings:
                 self.zoom = int(settings["zoom"])
@@ -591,13 +848,17 @@ class PipCameraWidget(QWidget):
             if "pan_y" in settings:
                 self.pan_y = int(settings["pan_y"])
             if "size" in settings:
-                min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
-                clamped_size = max(
-                    min_base, min(MAX_WIDGET_SIZE, int(settings["size"]))
-                )
-                if clamped_size != self.base_width:
-                    self.base_width = clamped_size
-                    size_changed = True
+                new_global_size = int(settings["size"])
+                if new_global_size != self._global_size:
+                    self._global_size = new_global_size
+                    if not self._using_avatar_custom_size:
+                        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+                        clamped_size = max(
+                            min_base, min(MAX_WIDGET_SIZE, new_global_size)
+                        )
+                        if clamped_size != self.base_width:
+                            self.base_width = clamped_size
+                            size_changed = True
 
         if size_changed:
             self.update_ui_geometry()
@@ -606,13 +867,15 @@ class PipCameraWidget(QWidget):
             self._refresh_display()
 
     def toggle_avatar(self):
-        """Alterna a visualização entre a Câmera e a Imagem de Avatar com cross-fade suave."""
+        """Alterna apenas a fonte entre Câmera e Avatar com cross-fade suave, preservando formato e demais configurações do widget."""
         if self.avatar_pixmap and not self.avatar_pixmap.isNull():
             prev_pix = self.video_label.pixmap()
             if prev_pix.isNull() and self._current_pixmap is not None:
                 prev_pix = self._current_pixmap
 
             self.use_avatar = not self.use_avatar
+            self._last_synced_use_avatar = self.use_avatar
+
             if self.use_avatar:
                 self._pending_camera_crossfade = False
                 self.camera_worker.set_paused(
@@ -644,9 +907,13 @@ class PipCameraWidget(QWidget):
         self.store_current_state()
 
     def toggle_mirror(self):
-        """Alterna o espelhamento horizontal do vídeo."""
-        self.mirror_video = not self.mirror_video
-        self._push_worker_params()
+        """Alterna o espelhamento horizontal da fonte ativa (Avatar ou Vídeo)."""
+        if self.use_avatar and self.avatar_pixmap:
+            self.avatar_mirror = not self.avatar_mirror
+            self._refresh_display()
+        else:
+            self.mirror_video = not self.mirror_video
+            self._push_worker_params()
         self.store_current_state()
 
     def toggle_camera(self):
@@ -660,7 +927,9 @@ class PipCameraWidget(QWidget):
             )
 
             if new_index == -1 or new_cam_name is None:
-                logger.info("Nenhuma câmera disponível (todas filtradas ou desconectadas).")
+                logger.info(
+                    "Nenhuma câmera disponível (todas filtradas ou desconectadas)."
+                )
                 return
 
             if new_index != self.cam_index:
@@ -714,8 +983,8 @@ class PipCameraWidget(QWidget):
             logger.error("Erro ao trocar câmera: %s", e)
 
     def set_format(self, new_mode: str):
-        """Define diretamente o formato geométrico do widget."""
-        if new_mode == self.mode or new_mode not in SUPPORTED_MODES:
+        """Define diretamente o formato geométrico do widget e persiste apenas no escopo ativo."""
+        if new_mode not in SUPPORTED_MODES or new_mode == self.mode:
             return
 
         self.store_current_state()
@@ -724,12 +993,25 @@ class PipCameraWidget(QWidget):
         if not self.cam_name:
             all_cams = DeviceManager.get_cameras()
             self.cam_name = (
-                all_cams[self.cam_index]
-                if 0 <= self.cam_index < len(all_cams)
-                else ""
+                all_cams[self.cam_index] if 0 <= self.cam_index < len(all_cams) else ""
             )
 
         self.mode_key = f"{self.cam_name}_{self.mode}"
+
+        if self.use_avatar and self._using_avatar_custom_mode:
+            self.avatar_mode = new_mode
+            sel_id = self.avatar_id or self.config_manager.get("selected_avatar_id", "")
+            if sel_id:
+                AvatarManager.update_avatar(
+                    self.config_manager.configs, sel_id, mode=self.avatar_mode
+                )
+            self.update_ui_geometry()
+            self.config_manager.set_global("avatar_mode", self.avatar_mode)
+            logger.info("Formato do avatar alterado para: %s", self.avatar_mode)
+            return
+
+        self._using_avatar_custom_mode = False
+        self._global_mode = new_mode
         configs = self.config_manager.configs
         mode_cfg = configs.get(self.mode_key, configs.get(self.mode, {}))
         min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
@@ -761,13 +1043,34 @@ class PipCameraWidget(QWidget):
 
     def toggle_border_mode(self):
         """Alterna entre 'Cor Sólida' e 'Sinalizador de Áudio' (Modo Discord)."""
-        if self.border_mode == "Cor Sólida":
-            self.border_mode = "Sinalizador de Áudio"
-            self._attach_audio()
-        else:
-            self.border_mode = "Cor Sólida"
-            self._detach_audio()
+        self.border_mode = (
+            AVATAR_BORDER_MODE_AUDIO
+            if self.border_mode == AVATAR_BORDER_MODE_SOLID
+            else AVATAR_BORDER_MODE_SOLID
+        )
 
+        if self.use_avatar and self._using_avatar_custom_border:
+            self.avatar_border_mode = self.border_mode
+            sel_id = self.avatar_id or self.config_manager.get("selected_avatar_id", "")
+            if sel_id:
+                AvatarManager.update_avatar(
+                    self.config_manager.configs,
+                    sel_id,
+                    border_mode=self.avatar_border_mode,
+                )
+            self._sync_audio_attachment()
+            self._refresh_display()
+            self.config_manager.set_global(
+                "avatar_border_mode", self.avatar_border_mode
+            )
+            logger.info(
+                "Modo de borda do avatar alterado para: %s", self.avatar_border_mode
+            )
+            return
+
+        self._using_avatar_custom_border = False
+        self._global_border_mode = self.border_mode
+        self._sync_audio_attachment()
         self._refresh_display()
         self.config_manager.set_global("border_mode", self.border_mode)
         logger.info("Modo de borda alterado para: %s", self.border_mode)
@@ -785,13 +1088,24 @@ class PipCameraWidget(QWidget):
         self.click_through = not self.click_through
         was_visible = self.isVisible()
         current_pos = self.pos()
+        self.target_pos = current_pos
         self.controls_container.hide()
         self._apply_window_flags()
+        if IS_MACOS:
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         if was_visible:
             self.show()
             self.move(current_pos)
+            self._refresh_display()
+            if not self.click_through:
+                self.raise_()
+                self.activateWindow()
         self.config_manager.set_global("click_through", self.click_through)
+        if self.launcher is not None and hasattr(
+            self.launcher, "on_pip_click_through_changed"
+        ):
+            self.launcher.on_pip_click_through_changed(self)
         logger.info("Modo Click-Through: %s", self.click_through)
 
     def _start_fade(
@@ -865,18 +1179,21 @@ class PipCameraWidget(QWidget):
 
     def update_ui_geometry(self):
         """
-        Recalcula proporções reais da janela com base no formato e adapta/centraliza
+        Recalcula proporções reais da janela com base no formato efetivo e adapta/centraliza
         a FloatingToolbar para caber mesmo em widgets pequenos.
         """
         self._cancel_crossfade()
-        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
-        self.base_width = max(min_base, min(MAX_WIDGET_SIZE, int(self.base_width)))
-        self.curr_w, self.curr_h = compute_dimensions(self.base_width, self.mode)
+        eff_mode = self._effective_mode()
+        min_base = min_base_size_for_mode(eff_mode, MIN_WIDGET_SIZE)
+        effective_base = max(min_base, min(MAX_WIDGET_SIZE, int(self.base_width)))
+        if eff_mode == self.mode:
+            self.base_width = effective_base
+        self.curr_w, self.curr_h = compute_dimensions(effective_base, eff_mode)
         self.setFixedSize(self.curr_w, self.curr_h)
         self.video_label.setGeometry(0, 0, self.curr_w, self.curr_h)
 
         container_w, container_h = self.controls_container.adapt_to_size(
-            self.curr_w, self.curr_h, mode=self.mode
+            self.curr_w, self.curr_h, mode=eff_mode
         )
         self.controls_container.setGeometry(
             int((self.curr_w - container_w) / 2),
@@ -891,10 +1208,12 @@ class PipCameraWidget(QWidget):
 
     def resize_widget(self, delta: int):
         """Aumenta ou diminui a janela garantindo mínimo de 120x120 em todos os formatos."""
-        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+        min_base = min_base_size_for_mode(self._effective_mode(), MIN_WIDGET_SIZE)
         new_size = max(min_base, min(MAX_WIDGET_SIZE, self.base_width + int(delta)))
         if new_size != self.base_width:
             self.base_width = new_size
+            if self.use_avatar and self._using_avatar_custom_size:
+                self.avatar_size = new_size
             self.update_ui_geometry()
 
     def _apply_magnetic_snap(self, x: int, y: int) -> tuple[int, int]:
@@ -950,29 +1269,58 @@ class PipCameraWidget(QWidget):
             "avatar_zoom": self.avatar_zoom,
             "avatar_pan_x": self.avatar_pan_x,
             "avatar_pan_y": self.avatar_pan_y,
+            "avatar_mirror": self.avatar_mirror,
+            "avatar_mode": self.avatar_mode,
+            "avatar_border_mode": self.avatar_border_mode,
+            "avatar_border_color": self.avatar_border_color,
             "show_border": self.show_border,
-            "border_mode": self.border_mode,
-            "border_color": self.border_color,
             "border_width": int(self.border_width),
             "mirror_video": self.mirror_video,
             "starts_muted": self.is_mic_muted,
-            "last_mode": self.mode,
         }
+        if self.avatar_size is not None:
+            global_updates["avatar_size"] = self.avatar_size
+        if not self._using_avatar_custom_border:
+            global_updates["border_mode"] = self.border_mode
+            global_updates["border_color"] = self.border_color
+        if not self._using_avatar_custom_mode:
+            global_updates["last_mode"] = self.mode
+        sel_id = self.avatar_id or self.config_manager.get("selected_avatar_id", "")
+        if sel_id:
+            av_updates = {
+                "zoom": self.avatar_zoom,
+                "pan_x": self.avatar_pan_x,
+                "pan_y": self.avatar_pan_y,
+                "mirror": self.avatar_mirror,
+                "mode": self.avatar_mode,
+                "border_mode": self.avatar_border_mode,
+                "border_color": self.avatar_border_color,
+            }
+            if self.avatar_size is not None:
+                av_updates["size"] = self.avatar_size
+            AvatarManager.update_avatar(
+                self.config_manager.configs,
+                sel_id,
+                **av_updates,
+            )
         if self.cam_name:
             global_updates["last_camera_name"] = self.cam_name
+
+        mode_updates = {
+            "zoom": self.zoom,
+            "pan_x": self.pan_x,
+            "pan_y": self.pan_y,
+            "x": self.x(),
+            "y": self.y(),
+            "mirror": self.mirror_video,
+        }
+        if not self._using_avatar_custom_size:
+            mode_updates["size"] = self.base_width
 
         self.config_manager.update_many(
             global_updates=global_updates,
             mode_key=self.mode_key,
-            mode_updates={
-                "size": self.base_width,
-                "zoom": self.zoom,
-                "pan_x": self.pan_x,
-                "pan_y": self.pan_y,
-                "x": self.x(),
-                "y": self.y(),
-                "mirror": self.mirror_video,
-            },
+            mode_updates=mode_updates,
         )
 
     # ==========================================
@@ -1049,10 +1397,11 @@ class PipCameraWidget(QWidget):
         format_menu = menu.addMenu(
             get_icon("frame", COLORS["text_primary"], 15), "Formato"
         )
+        eff_mode = self._effective_mode()
         for fmt in SUPPORTED_MODES:
             act = QAction(fmt, format_menu)
             act.setCheckable(True)
-            act.setChecked(fmt == self.mode)
+            act.setChecked(fmt == eff_mode)
             act.triggered.connect(lambda _checked=False, m=fmt: self.set_format(m))
             format_menu.addAction(act)
 
@@ -1064,11 +1413,18 @@ class PipCameraWidget(QWidget):
         act_avatar.setEnabled(bool(self.avatar_pixmap))
         act_avatar.triggered.connect(self.toggle_avatar)
 
+        mirror_label = (
+            "Espelhar Avatar" if (self.use_avatar and self.avatar_pixmap) else "Espelhar Vídeo"
+        )
         act_mirror = menu.addAction(
-            get_icon("flip", COLORS["text_primary"], 15), "Espelhar Vídeo"
+            get_icon("flip", COLORS["text_primary"], 15), mirror_label
         )
         act_mirror.setCheckable(True)
-        act_mirror.setChecked(self.mirror_video)
+        act_mirror.setChecked(
+            self.avatar_mirror
+            if (self.use_avatar and self.avatar_pixmap)
+            else self.mirror_video
+        )
         act_mirror.triggered.connect(self.toggle_mirror)
 
         menu.addSeparator()
@@ -1077,7 +1433,9 @@ class PipCameraWidget(QWidget):
             get_icon("headphones", COLORS["text_primary"], 15), "Modo Reativo ao Áudio"
         )
         act_border_mode.setCheckable(True)
-        act_border_mode.setChecked(self.border_mode == "Sinalizador de Áudio")
+        act_border_mode.setChecked(
+            self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO
+        )
         act_border_mode.triggered.connect(self.toggle_border_mode)
 
         act_mic = menu.addAction(
@@ -1097,9 +1455,13 @@ class PipCameraWidget(QWidget):
         act_border_vis.setChecked(self.show_border)
         act_border_vis.triggered.connect(self.toggle_border_visibility)
 
+        hotkeys = self.config_manager.get("hotkeys", {})
+        lock_hk = hotkeys.get("toggle_click_through", "alt+l") if isinstance(hotkeys, dict) else "alt+l"
+        lock_hk_disp = format_hotkey_display(lock_hk) if lock_hk else ""
+        lock_suffix = f" ({lock_hk_disp})" if lock_hk_disp else " (via Bandeja/Setup)"
         act_lock = menu.addAction(
             get_icon("lock", COLORS["text_primary"], 15),
-            "Travar Posição (Click-Through)",
+            f"Travar Posição · Click-Through{lock_suffix}",
         )
         act_lock.setCheckable(True)
         act_lock.setChecked(self.click_through)
@@ -1111,14 +1473,14 @@ class PipCameraWidget(QWidget):
             get_icon("settings", COLORS["text_primary"], 15), "Abrir Setup"
         )
         act_setup.triggered.connect(
-            lambda: self.launcher.restore_from_tray()
-            if hasattr(self.launcher, "restore_from_tray")
-            else self.launcher.show()
+            lambda: (
+                self.launcher.restore_from_tray()
+                if hasattr(self.launcher, "restore_from_tray")
+                else self.launcher.show()
+            )
         )
 
-        act_close = menu.addAction(
-            get_icon("x", COLORS["danger"], 15), "Fechar Widget"
-        )
+        act_close = menu.addAction(get_icon("x", COLORS["danger"], 15), "Fechar Widget")
         act_close.triggered.connect(self.close_and_return)
 
         menu.exec(event.globalPos())
