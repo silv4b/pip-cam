@@ -124,15 +124,14 @@ class TestConfigManagerSave:
         config_manager.request_save()
         config_manager._save_timer.start.assert_called_once_with(200)
 
-    def test_do_save_handles_exception(self, config_manager, capsys):
+    def test_do_save_handles_exception(self, config_manager, caplog):
         """_do_save() deve tratar exceção do save_all_configs sem crash."""
         with patch(
             "classes.core.config_manager.save_all_configs",
             side_effect=PermissionError("Access denied"),
         ):
             config_manager._do_save()
-            captured = capsys.readouterr()
-            assert "Erro" in captured.out or "erro" in captured.out.lower()
+            assert "erro" in caplog.text.lower()
 
 
 class TestConfigManagerReload:
