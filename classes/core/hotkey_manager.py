@@ -1,5 +1,4 @@
 import ctypes
-import ctypes.wintypes
 from collections.abc import Callable
 
 from PyQt6.QtCore import QAbstractNativeEventFilter
@@ -8,6 +7,9 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from classes.shortcut_signals import ShortcutSignals
 from utils.functions import DEFAULT_HOTKEYS, IS_WINDOWS
 from utils.logger import get_logger
+
+if IS_WINDOWS:
+    import ctypes.wintypes
 
 logger = get_logger("hotkey_manager")
 

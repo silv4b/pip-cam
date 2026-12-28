@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 from classes.core.hotkey_manager import format_hotkey_display, parse_hotkey_win32
 from classes.ui.icons import get_icon
 from classes.ui.theme import COLORS, apply_windows_dark_titlebar, get_app_stylesheet
-from utils.functions import DEFAULT_HOTKEYS
+from utils.functions import DEFAULT_HOTKEYS, IS_WINDOWS
 
 HOTKEY_LABELS = [
     ("toggle_visibility", "Mostrar / Ocultar Câmera"),
@@ -173,9 +173,10 @@ class HotkeyRecorderEdit(QLineEdit):
             return None
 
         # 1. Tenta pelo virtual key nativo do Windows (mais confiável com Shift/ABNT2)
-        nvk = int(event.nativeVirtualKey())
-        if nvk in _WIN_VK_TO_TOKEN:
-            return _WIN_VK_TO_TOKEN[nvk]
+        if IS_WINDOWS:
+            nvk = int(event.nativeVirtualKey())
+            if nvk in _WIN_VK_TO_TOKEN:
+                return _WIN_VK_TO_TOKEN[nvk]
 
         # 2. Fallback pelo Qt.Key (funciona em Linux/macOS e testes sintéticos QKeyEvent)
         if Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
