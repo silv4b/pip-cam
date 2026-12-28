@@ -4,25 +4,25 @@
 
 ## Visão Geral
 
-O projeto PiP Cam possui **142 testes automatizados** distribuídos em 9 arquivos de teste, cobrindo **93%** do código-fonte. A suíte utiliza **pytest** como framework principal, **pytest-qt** para testes de interface gráfica e **unittest.mock** para simulação de hardware e filesystem.
+O projeto PiP Cam possui **233 testes automatizados** distribuídos em 13 arquivos de teste (além do `conftest.py`), cobrindo **91%** (**90,96%**) de todo o código-fonte (`classes/` e `utils/`), incluindo Views, widgets customizados, thread de câmera, atalhos globais e logging. A suíte utiliza **pytest** como framework principal, **pytest-qt** para testes de interface gráfica e **unittest.mock** para simulação de hardware e filesystem.
 
 ### Como Executar
 
 ```bash
-# Rodar todos os testes
-uv run pytest
+# Rodar todos os testes (Windows — usando o python do venv)
+.venv\Scripts\python.exe -m pytest tests/ --tb=short -q
 
-# Rodar com relatório de cobertura
-uv run poe test
+# Rodar com relatório de cobertura (limite mínimo: 90%)
+.venv\Scripts\python.exe -m pytest tests/ --cov=classes --cov=utils --cov-report=term -q
 
 # Rodar um arquivo específico
-uv run pytest tests/test_video_processor.py
+.venv\Scripts\python.exe -m pytest tests/test_video_processor.py
 
 # Modo verbose (mostra nome de cada teste)
-uv run pytest -v
+.venv\Scripts\python.exe -m pytest tests/ -v
 
 # Rodar um teste específico
-uv run pytest tests/test_video_processor.py::TestProcessFrame::test_zoom_applies_correctly
+.venv\Scripts\python.exe -m pytest tests/test_video_processor.py::TestProcessFrame::test_zoom_applies_correctly
 ```
 
 ### Estrutura de Testes
@@ -30,14 +30,19 @@ uv run pytest tests/test_video_processor.py::TestProcessFrame::test_zoom_applies
 ```text
 tests/
 ├── conftest.py                  # Fixtures globais (isolamento de filesystem)
-├── test_video_processor.py      # Processamento de imagem (31 testes)
-├── test_shortcut_signals.py     # Sinais de atalhos do teclado (13 testes)
-├── test_device_manager.py       # Gerenciamento de hardware (25 testes)
+├── test_video_processor.py      # Processamento de imagem e avatar (45 testes)
+├── test_views.py                # Launcher, PipCameraWidget e integração (32 testes)
+├── test_device_manager.py       # Gerenciamento de hardware (26 testes)
+├── test_floating_toolbar.py     # Barra de ferramentas flutuante responsiva (20 testes)
 ├── test_config_manager.py       # Gerenciamento de configurações (17 testes)
 ├── test_audio_analyzer.py       # Análise de áudio/microfone (15 testes)
-├── test_filter_dialogs.py       # Diálogo de filtragem de dispositivos (12 testes)
-├── test_floating_toolbar.py     # Barra de ferramentas flutuante (17 testes)
-└── test_functions.py            # Utilitários e I/O (14 testes)
+├── test_functions.py            # Utilitários, I/O, multi-monitor e logger (15 testes)
+├── test_filter_dialogs.py       # Diálogo de filtragem de dispositivos (13 testes)
+├── test_modern_widgets.py       # Widgets Studio Dark e editor de atalhos (13 testes)
+├── test_shortcut_signals.py     # Sinais de atalhos do teclado (13 testes)
+├── test_hotkey_manager.py       # Atalhos globais Win32 e fallback (12 testes)
+├── test_camera_worker.py        # Captura assíncrona em QThread (6 testes)
+└── test_system_tray.py          # Ícone da bandeja do sistema (6 testes)
 ```
 
 ## Configuração Global (`conftest.py`)
@@ -54,7 +59,7 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 ## 1. Processamento de Vídeo (`test_video_processor.py`)
 
 **Classe testada:** `VideoProcessor` (em `classes/core/video_processor.py`)
-**Total de testes:** 31
+**Total de testes:** 45
 
 ### TestProcessFrame — Processamento de Frames
 
@@ -112,7 +117,7 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 ## 3. Gerenciamento de Dispositivos (`test_device_manager.py`)
 
 **Classe testada:** `DeviceManager` (em `classes/core/device_manager.py`)
-**Total de testes:** 25
+**Total de testes:** 26
 
 ### TestGetNextAvailableCamera — Seleção Cíclica de Câmera
 
@@ -228,7 +233,7 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 ## 5. Análise de Áudio (`test_audio_analyzer.py`)
 
 **Classe testada:** `AudioAnalyzer` (em `classes/core/audio_analyzer.py`)
-**Total de testes:** 13
+**Total de testes:** 15
 
 | Teste | Descrição |
 |---|---|
@@ -249,7 +254,7 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 ## 6. Diálogo de Filtragem (`test_filter_dialogs.py`)
 
 **Classe testada:** `FilterDialog` (em `classes/ui/filter_dialogs.py`)
-**Total de testes:** 12
+**Total de testes:** 13
 
 | Teste | Descrição |
 |---|---|
@@ -269,12 +274,12 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 ## 7. Barra de Ferramentas Flutuante (`test_floating_toolbar.py`)
 
 **Classe testada:** `FloatingToolbar` (em `classes/ui/floating_toolbar.py`)
-**Total de testes:** 17
+**Total de testes:** 20
 
 | Teste | Descrição |
 |---|---|
 | `test_toolbar_creation` | Verifica que a `FloatingToolbar` é criada e inicia oculta (`hide()` é chamado no `__init__`). |
-| `test_all_buttons_exist` | Confirma que todos os 8 botões de controle estão presentes na toolbar. |
+| `test_all_buttons_exist` | Confirma que todos os botões de controle estão presentes na toolbar. |
 | `test_close_signal` | Testa que clicar no botão de fechar emite o sinal `close_requested`. |
 | `test_resize_plus_signal` | Confirma que o botão "+" emite `resize_requested` com valor positivo (20) para aumentar o widget. |
 | `test_resize_minus_signal` | Confirma que o botão "-" emite `resize_requested` com valor negativo (-20) para diminuir o widget. |
@@ -285,12 +290,16 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 | `test_border_mode_toggle_signal` | Testa que o botão de modo de borda (Discord/áudio) emite o sinal `border_mode_toggled` ao ser clicado. |
 | `test_button_tooltips` | Verifica que os botões possuem tooltips informativos indicando o atalho de teclado correspondente. |
 | `test_button_sizes` | Confirma que todos os botões têm tamanho fixo de 32x32 pixels, garantindo consistência visual. |
-| `test_all_signals_defined` | Verifica que todos os 7 sinais de comunicação com o widget pai estão definidos na classe. |
+| `test_all_signals_defined` | Verifica que todos os sinais de comunicação com o widget pai estão definidos na classe. |
+| `test_preview_toolbar_shows_all_nine_buttons_centered_symmetrically` | Garante que todos os 9 botões ficam visíveis e centralizados simetricamente na pré-visualização. |
+| `test_compact_120px_widget_uses_three_rows_fitting_inside_circle` | Verifica o layout compacto em 3 linhas (`3/3/3`) abaixo de 200px no círculo e retorno para 2 linhas. |
+| `test_rectangular_modes_only_compact_below_170_width` | Valida que formatos retangulares (`4:3`, `16:9`, `9:16`) só ativam 3 linhas abaixo de 170px de largura. |
+| `test_all_buttons_keep_circular_radius_when_adapted_to_200px_and_120px` | Confirma que todos os 9 botões (incluindo os com estado ativo) mantêm `border-radius` circular em todos os tamanhos. |
 
-## 8. Utilitários e I/O (`test_functions.py`)
+## 8. Utilitários, Multi-monitor e Logger (`test_functions.py`)
 
-**Módulo testado:** `utils/functions.py`
-**Total de testes:** 14
+**Módulos testados:** `utils/functions.py` e `utils/logger.py`
+**Total de testes:** 15
 
 ### TestInitAppEnvironment — Inicialização do Ambiente
 
@@ -329,27 +338,86 @@ Redireciona todas as constantes de caminho do módulo `utils/functions.py` (`BAS
 | `test_returns_absolute_path_in_development` | Em modo desenvolvimento, `resource_path` retorna caminho absoluto relativo ao script. |
 | `test_returns_path_from_meipass_in_production` | Quando empacotado com PyInstaller, `resource_path` usa `_MEIPASS` como base. |
 
+### TestEnvironmentAndLogger — Ambiente, Multi-monitor e Logging
+
+| Teste | Descrição |
+|---|---|
+| `test_init_app_environment_migrates_legacy_config_and_avatar` | Valida a criação explícita dos diretórios em `init_app_environment()`. |
+| `test_get_valid_window_pos_and_rect_visibility` | Verifica o clamp de janelas fora da tela e a visibilidade em múltiplos monitores. |
+| `test_setup_logging_creates_log_file_and_returns_logger` | Valida a criação do `RotatingFileHandler` em `pipcam.log` e a idempotência do logger. |
+
+## 9. Bandeja do Sistema (`test_system_tray.py`)
+
+**Classe testada:** `SystemTrayIcon` (em `classes/ui/system_tray.py`)
+**Total de testes:** 6
+
+| Teste | Descrição |
+|---|---|
+| `test_tray_creation` | Verifica que o ícone da bandeja é criado com tooltip e menu de contexto corretos. |
+| `test_restore_action_emits_signal` | Confirma que a ação "Abrir Setup" emite o sinal `restore_requested`. |
+| `test_quit_action_emits_signal` | Confirma que a ação "Sair" emite o sinal `quit_requested`. |
+| `test_menu_actions_labels` | Verifica os rótulos das ações do menu de contexto ("Abrir Setup" e "Sair"). |
+| `test_single_click_restores` | Um clique simples (`Trigger`) no ícone emite `restore_requested`. |
+| `test_double_click_does_not_restore` | Um duplo clique (`DoubleClick`) não emite `restore_requested`. |
+
+## 10. Captura Assíncrona de Câmera (`test_camera_worker.py`)
+
+**Classe testada:** `CameraWorker` (em `classes/core/camera_worker.py`)
+**Total de testes:** 6
+
+Cobre captura de frames em background (`QThread`), emissão de `QImage` nas dimensões alvo, liberação de hardware em pausa (`release_device=True`), prazo de aquecimento (`release_delay_s`) para retomada rápida Avatar → Câmera, troca de câmera, reconexão com backoff exponencial após falhas consecutivas e emissão de status desconectado.
+
+## 11. Gerenciador de Atalhos Globais (`test_hotkey_manager.py`)
+
+**Módulo testado:** `classes/core/hotkey_manager.py`
+**Total de testes:** 12
+
+Cobre parsing e formatação de atalhos (`parse_hotkey`, `format_hotkey_display`), registro nativo Win32 (`RegisterHotKey` + filtro `WM_HOTKEY`), fallback automático para a biblioteca `keyboard`, despacho dos sinais de todas as ações (incluindo `Alt+T` Click-Through) e limpeza segura em `cleanup()`.
+
+## 12. Widgets Studio Dark e Editor de Atalhos (`test_modern_widgets.py`)
+
+**Módulos testados:** `classes/ui/modern_widgets.py` e `classes/ui/hotkey_dialog.py`
+**Total de testes:** 13
+
+Cobre interações, pintura e animações de `HoverAnimatedButton`, `SidebarNavButton`, `SmoothSlider` (arraste, fade e estado desabilitado), `ToggleSwitch`, `SettingsCard`, `FadeEnabledGroup`, `SmoothVUMeter` (balística 60 FPS e faixas de cor), `ColorSwatchBar`, `AnimatedStackedWidget`, `ModernComboBox`, `SmoothMenu`, `SmoothScrollArea` (wheel e trackpad), `LivePreviewWidget` (cross-fade, hover e scroll), `HotkeyRecorderEdit` e `HotkeyDialog`.
+
+## 13. Views e Integração (`test_views.py`)
+
+**Módulos testados:** `classes/views/launcher.py`, `classes/views/pip_widget.py` e integrações core/UI
+**Total de testes:** 32
+
+Cobre o ciclo de vida completo do `Launcher` e do `PipCameraWidget`:
+- Roundtrip completo de persistência de todas as configurações e restauração de geometria sem maximizar indevidamente
+- Sidebar recolhível, troca animada entre seções (fade-in) e limpeza de effects
+- Redimensionamento da pré-visualização com limite automático ao palco e mínimo de `120×120` em todos os formatos (`Círculo`, `1:1`, `4:3`, `16:9`, `9:16`)
+- Redefinição animada de enquadramento (Zoom, Y e X), habilitação/desabilitação com fade das opções de Avatar
+- Cross-fade 100% opaco Câmera ↔ Avatar, fade-in/fade-out do widget ao iniciar/fechar, encaixe magnético, coordenadas negativas em múltiplos monitores, click-through, menu de contexto, live sync e ações rápidas do System Tray
+
 ## Cobertura por Módulo
 
 | Módulo | Cobertura | Status |
 |---|---|---|
-| `audio_analyzer.py` | **100%** | Completo |
-| `config_manager.py` | **100%** | Completo |
-| `device_manager.py` | **100%** | Completo |
-| `video_processor.py` | **100%** | Completo |
-| `shortcut_signals.py` | **100%** | Completo |
-| `filter_dialogs.py` | **100%** | Completo |
-| `floating_toolbar.py` | **100%** | Completo |
-| `functions.py` | 64% | 30 linhas restantes (migração no import) |
-| **TOTAL** | **93%** | **142 testes passando** |
+| `classes/shortcut_signals.py` | **100%** | Completo |
+| `classes/ui/icons.py` | **100%** | Completo |
+| `classes/ui/system_tray.py` | **100%** | Completo |
+| `classes/core/config_manager.py` | **98%** | Excelente |
+| `classes/ui/floating_toolbar.py` | **98%** | Excelente |
+| `classes/ui/filter_dialogs.py` | **97%** | Excelente |
+| `classes/core/video_processor.py` | **95%** | Excelente |
+| `classes/ui/modern_widgets.py` | **95%** | Excelente |
+| `classes/core/audio_analyzer.py` | **92%** | Excelente |
+| `classes/core/device_manager.py` | **92%** | Excelente |
+| `classes/views/pip_widget.py` | **91%** | Excelente |
+| `utils/logger.py` | **91%** | Excelente |
+| `classes/views/launcher.py` | **89%** | Muito bom |
+| `classes/ui/theme.py` | **88%** | Muito bom |
+| `classes/core/camera_worker.py` | **87%** | Muito bom |
+| `classes/ui/hotkey_dialog.py` | **87%** | Muito bom |
+| `classes/core/hotkey_manager.py` | **85%** | Muito bom |
+| `utils/functions.py` | **73%** | Migração legada não executada em testes isolados |
+| **TOTAL** | **91% (90,96%)** | **233 testes passando (`fail_under = 90%`)** |
 
-## Análise de Qualidade dos Testes
+## Notas de Qualidade dos Testes
 
-### Falsos Positivos Detectados e Corrigidos
-
-- **`test_min_zoom`** (removido): Duplicava `test_returns_correct_dimensions` com os mesmos parâmetros (zoom=100) e as mesmas asserções.
-- **`import pytest` ausente** em `test_shortcut_signals.py`: O arquivo funcionava por importação implícita do pytest, mas foi adicionado para seguir boas práticas.
-
-### Linhas Não Cobertas (`functions.py` — 30 linhas)
-
-As linhas 26-35, 57-59, 64-75 e 79-91 são código de migração que executa **durante o import do módulo** (antes dos testes rodarem) e lógica de `_migrate_old_files` que depende de `os.path.exists` com caminhos hardcoded no momento do import. Para cobrir essas linhas seria necessário fazer reload dinâmico do módulo com `importlib.reload()` combinado com mocks complexos — o que traria mais complexidade do que valor, já que são caminhos de migração que rodam uma única vez na vida real.
+- Todos os módulos de negócio, interface (`Launcher`, `PipCameraWidget`, `modern_widgets`, `hotkey_dialog`, `theme`, `icons`), threading (`camera_worker`) e utilitários (`logger`, `functions`) agora são medidos na cobertura total, superando o piso de **90%** configurado em `pyproject.toml`.
+- Os caminhos não cobertos em `utils/functions.py` correspondem principalmente a ramificações de migração única de diretórios legados e fallbacks de SO não-Windows.

@@ -25,13 +25,13 @@ jobs:
               run: uv python install 3.12
 
             - name: Install dependencies
-              run: |
-                  uv sync
-                  uv add pyinstaller
+              run: uv sync
+
+            - name: Lint
+              run: uv run ruff check .
 
             - name: Build Executable
-              run: |
-                  uv run pyinstaller --noconfirm pipcamwin.spec
+              run: uv run pyinstaller --noconfirm pipcamwin.spec
 
             - name: Compile .ISS to .EXE
               uses: Minionguyjpro/Inno-Setup-Action@v1.2.2

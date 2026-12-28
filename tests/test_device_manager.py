@@ -226,16 +226,15 @@ class TestGetCameras:
                 cameras = DeviceManager.get_cameras()
                 assert cameras == ["Webcam HD", "USB Camera"]
 
-    def test_windows_returns_empty_on_error(self, capsys):
-        """Em Windows, se pygrabber falhar, get_cameras retorna lista vazia e imprime erro."""
+    def test_windows_returns_empty_on_error(self, caplog):
+        """Em Windows, se pygrabber falhar, get_cameras retorna lista vazia e registra aviso no log."""
         with patch("classes.core.device_manager.IS_WINDOWS", True), patch(
             "pygrabber.dshow_graph.FilterGraph",
             side_effect=Exception("COM error"),
         ):
             cameras = DeviceManager.get_cameras()
             assert cameras == []
-            captured = capsys.readouterr()
-            assert "Erro ao listar câmeras no Windows" in captured.out
+            assert "Erro ao listar câmeras no Windows" in caplog.text
 
     def test_linux_scans_opencv_indices(self):
         """Em Linux/Mac, get_cameras faz scan nos índices do OpenCV e retorna nomes genéricos."""

@@ -1,21 +1,29 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-from PyInstaller.utils.hooks import collect_data_files
-
-qt_themes_datas = collect_data_files('qt_themes')
-
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('classes', 'classes/'), ('utils', 'utils/'), ('assets', 'assets/')] + qt_themes_datas,
-    hiddenimports=['qt_themes'],
+    datas=[
+        ('assets/pipcam_icon.ico', 'assets'),
+        ('assets/pipcam_icon.png', 'assets'),
+    ],
+    hiddenimports=['PyQt6.QtSvg'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'tkinter',
+        'unittest',
+        'pytest',
+        'pytest_qt',
+        'coverage',
+        'ruff',
+        'matplotlib',
+        'scipy',
+    ],
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 pyz = PYZ(a.pure)
 
@@ -29,7 +37,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

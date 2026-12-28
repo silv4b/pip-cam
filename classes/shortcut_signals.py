@@ -15,3 +15,4 @@ class ShortcutSignals(QObject):
     toggle_format_signal = pyqtSignal()
     toggle_border_mode_signal = pyqtSignal()
     toggle_border_visibility_signal = pyqtSignal()
+    toggle_click_through_signal = pyqtSignal()

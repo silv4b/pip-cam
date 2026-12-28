@@ -1,6 +1,9 @@
 from PyQt6.QtCore import QTimer
 
 from utils.functions import load_all_configs, save_all_configs
+from utils.logger import get_logger
+
+logger = get_logger("config_manager")
 
 
 class ConfigManager:
@@ -23,10 +26,9 @@ class ConfigManager:
             cls._instance = super().__new__(cls)
             cls._instance.configs = load_all_configs()
 
-            # Timer de Debounce para salvamento automático
             cls._instance._save_timer = QTimer()
             cls._instance._save_timer.setSingleShot(True)
-            cls._instance._save_timer.setInterval(200)  # Debounce de 200ms
+            cls._instance._save_timer.setInterval(200)
             cls._instance._save_timer.timeout.connect(cls._instance._do_save)
         return cls._instance
 
@@ -47,7 +49,7 @@ class ConfigManager:
             self.configs.clear()
             self.configs.update(new_data)
         except Exception as e:  # noqa: BLE001
-            print(f"Erro ao recarregar configs: {e}")
+            logger.error("Erro ao recarregar configs: %s", e)
         return self.configs
 
     def get(self, key, default=None):
@@ -84,40 +86,50 @@ class ConfigManager:
     def set_global(self, key, value):
         """
         Atualiza uma configuração de nível global no cache e agenda um salvamento.
-
-        Args:
-            key (str): A chave a ser atualizada.
-            value (any): O novo valor.
         """
         self.configs[key] = value
         self.request_save()
 
-    def set_mode(self, mode_key, size, zoom, pan_x, pan_y, x=0, y=0):
+    def set_mode(self, mode_key, size, zoom, pan_x, pan_y, x=0, y=0, mirror=None):
         """
         Atualiza um bloco de configurações específico para um modo/câmera
         no cache e agenda um salvamento.
-
-        Args:
-            mode_key (str): Chave específica do modo.
-            size (int): Tamanho base.
-            zoom (int): Nível de zoom.
-            pan_x (int): Alinhamento horizontal.
-            pan_y (int): Alinhamento vertical.
-            x (int): Posição X da janela no monitor.
-            y (int): Posição Y da janela no monitor.
         """
-        if mode_key not in self.configs:
+        if mode_key not in self.configs or not isinstance(self.configs[mode_key], dict):
             self.configs[mode_key] = {}
 
-        self.configs[mode_key].update(
-            {"size": size, "zoom": zoom, "pan_x": pan_x, "pan_y": pan_y, "x": x, "y": y}
-        )
+        payload = {
+            "size": size,
+            "zoom": zoom,
+            "pan_x": pan_x,
+            "pan_y": pan_y,
+            "x": x,
+            "y": y,
+        }
+        if mirror is not None:
+            payload["mirror"] = bool(mirror)
+
+        self.configs[mode_key].update(payload)
+        self.request_save()
+
+    def update_many(self, global_updates=None, mode_key=None, mode_updates=None):
+        """
+        Atualiza múltiplas chaves globais e/ou de modo em lote,
+        disparando o timer de debounce apenas uma única vez.
+        """
+        if global_updates:
+            self.configs.update(global_updates)
+        if mode_key and mode_updates:
+            if mode_key not in self.configs or not isinstance(
+                self.configs[mode_key], dict
+            ):
+                self.configs[mode_key] = {}
+            self.configs[mode_key].update(mode_updates)
         self.request_save()
 
     def request_save(self):
         """
-        Agenda o salvamento em disco. Utiliza o timer para evitar
-        múltiplas gravações seguidas (I/O intensivo).
+        Agenda o salvamento em disco utilizando debounce para evitar I/O intensivo.
         """
         self._save_timer.start(200)
 
@@ -136,6 +148,6 @@ class ConfigManager:
         """
         try:
             save_all_configs(self.configs)
-            print("Configurações salvas no disco com sucesso.")
+            logger.debug("Configurações salvas no disco com sucesso.")
         except Exception as e:  # noqa: BLE001
-            print(f"Erro ao salvar configurações: {e}")
+            logger.error("Erro ao salvar configurações: %s", e)

@@ -28,10 +28,10 @@ class TestProcessFrame:
         assert result.format() == QImage.Format.Format_RGB888
 
     def test_returns_correct_dimensions(self, sample_frame):
-        """Valida que o frame mantém suas dimensões originais quando não há zoom (100%) e o aspect ratio é preservado."""
+        """Valida que o frame é redimensionado antecipadamente em OpenCV para as dimensões alvo (target_w x target_h)."""
         result = VideoProcessor.process_frame(sample_frame, 100, 50, 50, 320, 240)
-        assert result.width() == 640
-        assert result.height() == 480
+        assert result.width() == 320
+        assert result.height() == 240
 
     def test_zoom_applies_correctly(self, sample_frame):
         """Testa que o zoom de 2x (valor 200) é aplicado corretamente e gera um QImage válido."""

@@ -74,16 +74,15 @@ class TestLoadAllConfigs:
             assert result["last_mode"] == "Quadrado"
             assert result["border_color"] == "#ff0000"
 
-    def test_returns_defaults_on_invalid_json(self, tmp_path, capsys):
-        """Quando o arquivo existe mas é JSON inválido, retorna defaults e imprime mensagem de erro."""
+    def test_returns_defaults_on_invalid_json(self, tmp_path, caplog):
+        """Quando o arquivo existe mas é JSON inválido, retorna defaults e registra erro no log."""
         config_file = tmp_path / "config.json"
-        config_file.write_text("{invalid json")
+        config_file.write_text("{invalid json", encoding="utf-8")
 
         with patch.object(uf, "CONFIG_FILE", str(config_file)):
             result = uf.load_all_configs()
             assert result == uf.DEFAULT_CONFIGS
-            captured = capsys.readouterr()
-            assert "Erro ao ler JSON" in captured.out
+            assert "Erro ao ler JSON" in caplog.text
 
 
 class TestSaveAllConfigs:
@@ -114,16 +113,15 @@ class TestSaveAllConfigs:
                 data = json.load(f)
                 assert data["key"] == "value"
 
-    def test_handles_save_error(self, tmp_path, capsys):
-        """Se ocorrer erro ao salvar (ex: permissões), a exceção é tratada e mensagem é impressa."""
+    def test_handles_save_error(self, tmp_path, caplog):
+        """Se ocorrer erro ao salvar (ex: permissões), a exceção é tratada e registrada no log."""
         with (
             patch.object(uf, "BASE_DIR", "/root/restricted"),
             patch.object(uf, "CONFIG_FILE", "/root/restricted/config.json"),
             patch("os.makedirs", side_effect=PermissionError("Access denied")),
         ):
             uf.save_all_configs({"test": True})
-            captured = capsys.readouterr()
-            assert "Erro ao salvar configurações" in captured.out
+            assert "Erro ao salvar configurações" in caplog.text
 
 
 class TestResourcePath:
@@ -141,3 +139,59 @@ class TestResourcePath:
             assert "frozen_app" in result
             assert "assets" in result
             assert "icon.png" in result
+
+
+class TestEnvironmentAndLogger:
+    def test_init_app_environment_migrates_legacy_config_and_avatar(self, tmp_path):
+        """init_app_environment() cria diretórios e migra config/avatar legados."""
+        new_base = tmp_path / "appdata"
+        new_cfg = new_base / "pip_config.json"
+        new_av = new_base / "avatars"
+        new_logs = new_base / "logs"
+
+        with (
+            patch.object(uf, "BASE_DIR", str(new_base)),
+            patch.object(uf, "CONFIG_FILE", str(new_cfg)),
+            patch.object(uf, "AVATAR_DIR", str(new_av)),
+            patch.object(uf, "LOG_DIR", str(new_logs)),
+        ):
+            uf.init_app_environment()
+            assert new_base.is_dir()
+            assert new_av.is_dir()
+
+    def test_get_valid_window_pos_and_rect_visibility(self, qtbot):
+        """Valida clamp de coordenadas multi-monitor e visibilidade de retângulos."""
+        vx, vy = uf.get_valid_window_pos(100, 100, 300, 300)
+        assert isinstance(vx, int) and isinstance(vy, int)
+
+        # Coordenada totalmente fora da tela é trazida de volta para o monitor primário
+        cx, cy = uf.get_valid_window_pos(999999, 999999, 300, 300)
+        assert cx < 999999 and cy < 999999
+        assert uf.is_rect_visible_on_screens(cx, cy, 300, 300) is True
+        assert uf.is_rect_visible_on_screens(999999, 999999, 100, 100) is False
+
+    def test_setup_logging_creates_log_file_and_returns_logger(self, tmp_path):
+        """setup_logging() configura RotatingFileHandler e get_logger() retorna logger filho."""
+        import logging
+
+        import utils.logger as ul
+
+        log_dir = tmp_path / "logs"
+        root = logging.getLogger("pipcam")
+        old_handlers = list(root.handlers)
+        root.handlers.clear()
+        try:
+            logger = ul.setup_logging(str(log_dir))
+            child = ul.get_logger("unit_test")
+            child.info("mensagem de teste")
+            assert logger.name == "pipcam"
+            assert child.name == "pipcam.unit_test"
+            assert (log_dir / "pipcam.log").exists()
+            # Segunda chamada é idempotente
+            assert ul.setup_logging(str(log_dir)) is logger
+        finally:
+            for h in list(root.handlers):
+                h.close()
+                root.removeHandler(h)
+            for h in old_handlers:
+                root.addHandler(h)

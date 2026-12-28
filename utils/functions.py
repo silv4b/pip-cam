@@ -1,9 +1,15 @@
+import copy
 import json
 import os
 import platform
 import shutil
 import sys
+import tempfile
 from contextlib import contextmanager
+
+from utils.logger import get_logger
+
+logger = get_logger("functions")
 
 # ==========================================
 # Constantes de Plataforma
@@ -16,35 +22,37 @@ SYSTEM = platform.system()
 # ==========================================
 # Configurações de Diretórios Centralizados
 # ==========================================
-if os.name == "nt":
-    # No Windows, usamos a pasta AppData do usuário
+if IS_WINDOWS:
     APPDATA = os.environ.get("APPDATA", os.path.expanduser("~\\AppData\\Roaming"))
     BASE_DIR = os.path.join(APPDATA, "PiP_Cam")
-
-    # Migração do diretório local para o AppData (se existir localmente e não no AppData)
-    LOCAL_BASE_DIR = "pip_cam_config"
-    if os.path.exists(LOCAL_BASE_DIR) and not os.path.exists(BASE_DIR):
-        try:
-            # Tenta criar a pasta pai se necessário
-            os.makedirs(os.path.dirname(BASE_DIR), exist_ok=True)
-            shutil.move(LOCAL_BASE_DIR, BASE_DIR)
-            print(f"Migrado diretório de configuração: {LOCAL_BASE_DIR} -> {BASE_DIR}")
-        except Exception as e:  # noqa: BLE001
-            print(f"Erro ao migrar diretório local para AppData: {e}")
 else:
-    # No Linux/MacOS usamos uma pasta oculta na home
     BASE_DIR = os.path.join(os.path.expanduser("~"), ".pip_cam_config")
 
 CONFIG_FILE = os.path.join(BASE_DIR, "pip_config.json")
 AVATAR_DIR = os.path.join(BASE_DIR, "avatars")
-
-# Garante que as pastas existam
-os.makedirs(AVATAR_DIR, exist_ok=True)
+LOG_DIR = os.path.join(BASE_DIR, "logs")
 
 
 # ==========================================
 # Migração de Versões Antigas
 # ==========================================
+def _migrate_local_base_dir():
+    """
+    Migra o diretório legado 'pip_cam_config' local para o AppData no Windows,
+    caso exista localmente e o destino ainda não exista.
+    """
+    if not IS_WINDOWS:
+        return
+    local_base_dir = "pip_cam_config"
+    if os.path.exists(local_base_dir) and not os.path.exists(BASE_DIR):
+        try:
+            os.makedirs(os.path.dirname(BASE_DIR), exist_ok=True)
+            shutil.move(local_base_dir, BASE_DIR)
+            logger.info("Migrado diretório de configuração: %s -> %s", local_base_dir, BASE_DIR)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Erro ao migrar diretório local para AppData: %s", e)
+
+
 def _migrate_old_files():
     """
     Migra arquivos de configuração e avatares antigos do diretório local
@@ -52,51 +60,50 @@ def _migrate_old_files():
     """
     try:
         migrated = False
-        # Move config
-        OLD_CONFIG = "pip_config.json"
-        if os.path.exists(OLD_CONFIG) and not os.path.exists(CONFIG_FILE):
-            shutil.move(OLD_CONFIG, CONFIG_FILE)
-            print(f"Migrado: {OLD_CONFIG} -> {CONFIG_FILE}")
+        old_config = "pip_config.json"
+        if os.path.exists(old_config) and not os.path.exists(CONFIG_FILE):
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            shutil.move(old_config, CONFIG_FILE)
+            logger.info("Migrado: %s -> %s", old_config, CONFIG_FILE)
             migrated = True
 
-        # Move avatars
-        OLD_AVATAR_DIR = "avatar"
-        if os.path.exists(OLD_AVATAR_DIR):
-            for file in os.listdir(OLD_AVATAR_DIR):
-                old_path = os.path.join(OLD_AVATAR_DIR, file)
+        old_avatar_dir = "avatar"
+        if os.path.exists(old_avatar_dir):
+            os.makedirs(AVATAR_DIR, exist_ok=True)
+            for file in os.listdir(old_avatar_dir):
+                old_path = os.path.join(old_avatar_dir, file)
                 new_path = os.path.join(AVATAR_DIR, file)
                 if not os.path.exists(new_path):
                     shutil.move(old_path, new_path)
-            # Remove a pasta antiga se estiver vazia
             try:
-                os.rmdir(OLD_AVATAR_DIR)
+                os.rmdir(old_avatar_dir)
             except OSError:
                 pass
-            print(f"Migrados avatares de {OLD_AVATAR_DIR} para {AVATAR_DIR}")
+            logger.info("Migrados avatares de %s para %s", old_avatar_dir, AVATAR_DIR)
             migrated = True
 
-        # Se migrou algo, precisamos atualizar os caminhos INTERNOS do JSON
         if migrated and os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r") as f:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 content = f.read()
 
-            # Substitui o caminho antigo pelo novo no texto do JSON
-            new_content = content.replace('"avatar/', f'"{AVATAR_DIR}/')
-            new_content = new_content.replace("\\\\avatar\\\\", f"{AVATAR_DIR}\\\\")
+            escaped_avatar_dir = AVATAR_DIR.replace("\\", "\\\\")
+            new_content = content.replace('"avatar/', f'"{escaped_avatar_dir}/')
+            new_content = new_content.replace("\\\\avatar\\\\", f"{escaped_avatar_dir}\\\\")
 
-            with open(CONFIG_FILE, "w") as f:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 f.write(new_content)
-            print("Caminhos internos de avatares atualizados no config.")
+            logger.info("Caminhos internos de avatares atualizados no config.")
 
     except Exception as e:  # noqa: BLE001
-        print(f"Erro na migração: {e}")
+        logger.warning("Erro na migração: %s", e)
 
 
 def init_app_environment():
     """
     Inicializa as pastas e variáveis do sistema, executando migrações se necessário.
-    Garante que os diretórios de configuração e avatares existam.
+    Garante que os diretórios de configuração e avatares existam sem efeitos colaterais no import.
     """
+    _migrate_local_base_dir()
     os.makedirs(AVATAR_DIR, exist_ok=True)
     _migrate_old_files()
 
@@ -104,65 +111,188 @@ def init_app_environment():
 # ==========================================
 # Configurações Padrão
 # ==========================================
+DEFAULT_HOTKEYS = {
+    "resize_up": "alt+=",
+    "resize_down": "alt+-",
+    "toggle_visibility": "alt+s",
+    "toggle_avatar": "alt+a",
+    "toggle_mic": "alt+m",
+    "toggle_camera": "alt+c",
+    "toggle_format": "alt+f",
+    "toggle_border_mode": "alt+d",
+    "toggle_border_visibility": "alt+b",
+    "toggle_click_through": "alt+l",
+}
+
 DEFAULT_CONFIGS = {
     "border_color": "#4d6fc4",
     "border_mode": "Cor Sólida",
+    "border_width": 6,
+    "show_border": True,
+    "mirror_video": True,
     "last_mode": "Círculo",
     "last_camera_name": "",
     "use_avatar": False,
     "avatar_path": "",
+    "avatar_zoom": 100,
+    "avatar_pan_x": 50,
+    "avatar_pan_y": 50,
     "multi_cam_mode": False,
     "hide_toolbar": False,
+    "hide_launcher_on_start": True,
     "minimize_to_tray": True,
+    "sidebar_collapsed": False,
+    "snap_to_edges": True,
+    "click_through": False,
+    "keep_camera_on_avatar": False,
+    "hotkey_focus_only": False,
+    "auto_start_camera": False,
     "starts_muted": False,
     "ignored_cameras": [],
     "ignored_mics": [],
     "mic_device": -1,
+    "mic_device_name": "",
     "audio_sensitivity": 2.0,
     "audio_threshold": 0.01,
+    "launcher_page": 0,
+    "launcher_maximized": False,
+    "hotkeys": copy.deepcopy(DEFAULT_HOTKEYS),
 }
 
 
+def get_default_configs():
+    """Retorna uma cópia limpa das configurações padrão."""
+    return copy.deepcopy(DEFAULT_CONFIGS)
+
+
 # ==========================================
-# Operações de I/O
+# Operações de I/O (UTF-8 e Escrita Atômica)
 # ==========================================
 def load_all_configs():
     """
-    Carrega as configurações do JSON.
+    Carrega as configurações do JSON com encoding UTF-8.
     Se o arquivo não existir ou for inválido, cria/retorna as configurações padrão.
 
     Returns:
         dict: Dicionário contendo todas as configurações da aplicação.
     """
+    defaults = get_default_configs()
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE, "r") as f:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                # Faz merge com os defaults para garantir que novas chaves existam
-                return {**DEFAULT_CONFIGS, **data}
+                if not isinstance(data, dict):
+                    raise TypeError("Conteúdo JSON não é um objeto.")
+                merged = {**defaults, **data}
+                # Mescla dicionário de hotkeys para preservar novas ações padrão
+                saved_hotkeys = data.get("hotkeys")
+                if isinstance(saved_hotkeys, dict):
+                    merged["hotkeys"] = {**DEFAULT_HOTKEYS, **saved_hotkeys}
+                return merged
         except Exception as e:  # noqa: BLE001
-            print(f"Erro ao ler JSON: {e}. Usando padrões.")
-            return DEFAULT_CONFIGS
+            logger.error("Erro ao ler JSON: %s. Usando padrões.", e)
+            return defaults
 
-    # Se não existe, cria com os padrões
-    save_all_configs(DEFAULT_CONFIGS)
-    return DEFAULT_CONFIGS
+    save_all_configs(defaults)
+    return defaults
 
 
 def save_all_configs(configs):
     """
-    Salva o dicionário completo de configurações no disco em formato JSON.
+    Salva o dicionário completo de configurações no disco em formato JSON UTF-8
+    utilizando escrita atômica (arquivo temporário + os.replace) para evitar corrupção.
 
     Args:
         configs (dict): Dicionário com as configurações a serem salvas.
     """
+    tmp_path = None
     try:
-        # Garante que a pasta existe antes de tentar salvar o arquivo
-        os.makedirs(BASE_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w") as f:
-            json.dump(configs, f, indent=4)
+        target_dir = os.path.dirname(CONFIG_FILE) or BASE_DIR
+        os.makedirs(target_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix="pip_config_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            json.dump(configs, tmp_file, indent=4, ensure_ascii=False)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, CONFIG_FILE)
+        tmp_path = None
     except Exception as e:  # noqa: BLE001
-        print(f"Erro ao salvar configurações: {e}")
+        logger.error("Erro ao salvar configurações: %s", e)
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+# ==========================================
+# Geometria Multi-Monitor
+# ==========================================
+def is_rect_visible_on_screens(x, y, width, height, screens=None):
+    """
+    Verifica se um retângulo (x, y, width, height) possui interseção útil
+    com qualquer monitor disponível (suportando coordenadas negativas em multi-monitor).
+
+    Args:
+        x (int): Posição X da janela.
+        y (int): Posição Y da janela.
+        width (int): Largura da janela.
+        height (int): Altura da janela.
+        screens (list, optional): Lista de QScreen (usa QGuiApplication.screens() por padrão).
+
+    Returns:
+        bool: True se pelo menos uma área mínima da janela está visível em alguma tela.
+    """
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QGuiApplication
+
+    if screens is None:
+        screens = QGuiApplication.screens()
+    if not screens:
+        return True
+
+    win_rect = QRect(int(x), int(y), max(1, int(width)), max(1, int(height)))
+    min_visible = min(50, max(1, min(width, height) // 2))
+
+    for screen in screens:
+        inter = win_rect.intersected(screen.geometry())
+        if inter.width() >= min_visible and inter.height() >= min_visible:
+            return True
+    return False
+
+
+def get_valid_window_pos(saved_x, saved_y, width, height, screens=None):
+    """
+    Retorna (saved_x, saved_y) se a posição estiver visível em qualquer tela conectada;
+    caso contrário retorna a posição centralizada no monitor principal.
+    """
+    from PyQt6.QtGui import QGuiApplication
+
+    if screens is None:
+        screens = QGuiApplication.screens()
+
+    if (
+        saved_x is not None
+        and saved_y is not None
+        and is_rect_visible_on_screens(saved_x, saved_y, width, height, screens)
+    ):
+        return int(saved_x), int(saved_y)
+
+    primary = QGuiApplication.primaryScreen()
+    if primary is not None:
+        geo = primary.availableGeometry()
+        return (
+            geo.x() + max(0, (geo.width() - width) // 2),
+            geo.y() + max(0, (geo.height() - height) // 2),
+        )
+    return 100, 100
 
 
 def resource_path(relative_path):
@@ -177,8 +307,7 @@ def resource_path(relative_path):
         str: Caminho absoluto para o recurso.
     """
     try:
-        # O PyInstaller cria uma pasta temporária e armazena o caminho em _MEIPASS
-        base_path = sys._MEIPASS  # type: ignore
+        base_path = sys._MEIPASS  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
@@ -189,19 +318,10 @@ def block_signals(*widgets):
     """
     Context manager que bloqueia os sinais de um ou mais widgets Qt,
     evitando que setters disparem eventos durante alterações em lote.
-
-    Args:
-        *widgets: Widgets Qt cujos sinais serão temporariamente bloqueados.
-
-    Exemplo:
-        with block_signals(combo, slider):
-            combo.setCurrentIndex(0)
-            slider.setValue(50)
     """
-    for w in widgets:
-        w.blockSignals(True)
+    prev_states = [w.blockSignals(True) for w in widgets]
     try:
         yield
     finally:
-        for w in widgets:
-            w.blockSignals(False)
+        for w, prev in zip(widgets, prev_states, strict=False):
+            w.blockSignals(prev)
