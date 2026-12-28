@@ -1,17 +1,42 @@
-from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtGui import QPixmap
+import os
+
+from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QVariantAnimation
+from PyQt6.QtGui import QAction, QGuiApplication, QImage, QPixmap
 from PyQt6.QtWidgets import QLabel, QWidget
 
+from classes.core.audio_analyzer import SharedAudioManager
+from classes.core.camera_worker import CameraWorker
 from classes.core.config_manager import ConfigManager
-from classes.core.video_processor import VideoProcessor
+from classes.core.device_manager import DeviceManager
+from classes.core.video_processor import (
+    SUPPORTED_MODES,
+    VideoProcessor,
+    blend_pixmaps,
+    compute_dimensions,
+    min_base_size_for_mode,
+    process_avatar,
+)
 from classes.ui.floating_toolbar import FloatingToolbar
+from classes.ui.icons import get_icon
+from classes.ui.modern_widgets import SmoothMenu
+from classes.ui.theme import COLORS
+from utils.functions import get_valid_window_pos
+from utils.logger import get_logger
+
+logger = get_logger("pip_widget")
+
+MIN_WIDGET_SIZE = 120
+MAX_WIDGET_SIZE = 2000
+SNAP_THRESHOLD = 18
+SNAP_MARGIN = 12
 
 
 class PipCameraWidget(QWidget):
     """
-    O Widget principal da aplicação (A bolinha da câmera).
-    É uma janela sem bordas (FramelessWindowHint) que fica sempre no topo,
-    exibindo o processamento em tempo real do feed da câmera com máscaras.
+    O Widget principal da aplicação (overlay flutuante de câmera/avatar).
+    Usa captura assíncrona em QThread (CameraWorker), cache de avatar com CPU ~0%,
+    AudioAnalyzer compartilhado, suporte completo a múltiplos monitores,
+    menu de contexto, scroll interativo, snap magnético e modo click-through.
     """
 
     def __init__(
@@ -37,107 +62,106 @@ class PipCameraWidget(QWidget):
         avatar_zoom=100,
         avatar_pan_x=50,
         avatar_pan_y=50,
+        cam_name="",
+        border_width=6.0,
+        mirror_video=True,
+        snap_to_edges=True,
+        click_through=False,
+        keep_camera_on_avatar=False,
+        hotkey_focus_only=False,
     ):
-        """
-        Inicializa o widget flutuante da câmera.
-        
-        Args:
-            size_val (int): Tamanho base da janela em pixels.
-            cam_index (int): Índice da câmera do sistema a ser aberta.
-            launcher (Launcher): Referência para a janela de configurações principal.
-            mode (str): O formato inicial da máscara (Círculo, Quadrado, etc).
-            mode_key (str): Chave usada para salvar as configurações no JSON.
-            pos_x (int): Posição inicial X na tela.
-            pos_y (int): Posição inicial Y na tela.
-            zoom (int): Nível de zoom (100 a 500).
-            pan_x (int): Posição horizontal do recorte do zoom.
-            pan_y (int): Posição vertical do recorte do zoom.
-            border_color (str): Cor inicial da borda.
-            avatar_path (str): Caminho para a imagem de avatar (se existir).
-            use_avatar_default (bool): Se deve iniciar exibindo o avatar ao invés da câmera.
-            border_mode (str): Modo da borda ("Cor Sólida" ou "Sinalizador de Áudio").
-            mic_device (int): Índice do dispositivo de microfone selecionado.
-            starts_muted (bool): Se o avatar deve iniciar com indicação de mutado.
-            hide_toolbar (bool): Se a barra flutuante de ferramentas deve estar desabilitada.
-            show_border (bool): Se a borda deve ser desenhada ou não.
-            avatar_zoom (int): Nível de zoom do avatar (100 a 500).
-            avatar_pan_x (int): Alinhamento horizontal do avatar (0 a 100).
-            avatar_pan_y (int): Alinhamento vertical do avatar (0 a 100).
-        """
         super().__init__()
 
         # ==========================================
         # Sessão de Inicialização de Estado
         # ==========================================
-        self.zoom = zoom
-        self.avatar_zoom = avatar_zoom
-        self.avatar_pan_x = avatar_pan_x
-        self.avatar_pan_y = avatar_pan_y
-        self.border_color = border_color
-        self.current_border_color = border_color
-        self.avatar_path = avatar_path
-        self.use_avatar = False
-        self.border_mode = border_mode
-        self.is_mic_muted = starts_muted
-        self.hide_toolbar_flag = hide_toolbar
-        self.show_border = show_border
-        self.config_manager = ConfigManager()
-        
-        # Estado do áudio
-        self.audio_level = 0.0
-        self.audio_sensitivity = self.config_manager.configs.get("audio_sensitivity", 2.0)
-        self.audio_threshold = self.config_manager.configs.get("audio_threshold", 0.01)
-        self.mic_device = mic_device
-        self.audio_analyzer = None
-
-        # ==========================================
-        # Sessão de Configuração de Módulos (Áudio e Avatar)
-        # ==========================================
-        if self.border_mode == "Sinalizador de Áudio" and mic_device != -1:
-            from classes.core.audio_analyzer import AudioAnalyzer
-
-            self.audio_analyzer = AudioAnalyzer(mic_device)
-            self.audio_analyzer.set_sensitivity(self.audio_sensitivity)
-            self.audio_analyzer.level_changed.connect(self._on_audio_level_changed)
-            self.audio_analyzer.start()
-
-        # Carrega o avatar se existir
-        self.avatar_pixmap = None
-        import os
-
-        if self.avatar_path and os.path.exists(self.avatar_path):
-            self.avatar_pixmap = QPixmap(self.avatar_path)
-            if not self.avatar_pixmap.isNull():
-                self.use_avatar = use_avatar_default
-
         self.launcher = launcher
-        self.base_width = size_val
-        self.cam_index = cam_index
+        self.config_manager = ConfigManager()
+
         self.mode = mode
         self.mode_key = mode_key
-        self.pan_x = pan_x
-        self.pan_y = pan_y
-
-        # Guardamos a posição desejada de forma absoluta
-        self.target_pos = QPoint(pos_x, pos_y)
-
-        # ==========================================
-        # Sessão de Configuração da Janela (Window Flags)
-        # ==========================================
-        self.setWindowFlags(
-            Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.Tool
+        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+        self.base_width = max(min_base, min(MAX_WIDGET_SIZE, int(size_val)))
+        self.cam_index = cam_index
+        self.cam_name = cam_name or (
+            mode_key.rsplit("_", 1)[0] if "_" in mode_key else ""
         )
+
+        self.zoom = int(zoom)
+        self.pan_x = int(pan_x)
+        self.pan_y = int(pan_y)
+        self.mirror_video = bool(mirror_video)
+
+        self.avatar_path = avatar_path
+        self.avatar_zoom = int(avatar_zoom)
+        self.avatar_pan_x = int(avatar_pan_x)
+        self.avatar_pan_y = int(avatar_pan_y)
+        self.use_avatar = False
+
+        self.border_color = border_color or "#4d6fc4"
+        self.current_border_color = self.border_color
+        self.border_width = float(border_width)
+        self.border_mode = border_mode
+        self.show_border = bool(show_border)
+
+        self.hide_toolbar_flag = bool(hide_toolbar)
+        self.snap_to_edges = bool(snap_to_edges)
+        self.click_through = bool(click_through)
+        self.keep_camera_on_avatar = bool(keep_camera_on_avatar)
+        self.hotkey_focus_only = bool(hotkey_focus_only)
+        self.is_mic_muted = bool(starts_muted)
+
+        # Estado do áudio
+        self.audio_level = 0.0
+        self.audio_sensitivity = float(
+            self.config_manager.configs.get("audio_sensitivity", 2.0)
+        )
+        self.audio_threshold = float(
+            self.config_manager.configs.get("audio_threshold", 0.01)
+        )
+        self.mic_device = mic_device if mic_device is not None else -1
+        self.audio_analyzer = None
+        self._audio_acquired_device: int | None = None
+
+        # Cache de avatar e último frame de vídeo
+        self.avatar_pixmap: QPixmap | None = None
+        self._avatar_cache_key: tuple | None = None
+        self._avatar_cached_pixmap: QPixmap | None = None
+        self._last_video_image: QImage | None = None
+        self._camera_connected = True
+        self._status_message = ""
+        self._cleaned_up = False
+        self._returning_to_launcher = False
+        self._closing_with_fade = False
+        self._fade_anim: QPropertyAnimation | None = None
+        self._current_pixmap: QPixmap | None = None
+        self._crossfade_from: QPixmap | None = None
+        self._crossfade_progress: float = 1.0
+        self._crossfade_anim: QVariantAnimation | None = None
+        self._pending_camera_crossfade = False
+
+        self._load_avatar_pixmap(self.avatar_path, allow_default=use_avatar_default)
+
+        self.target_pos = QPoint(int(pos_x), int(pos_y))
+        self.old_pos: QPoint | None = None
+        self._initializing = True
+
+        # ==========================================
+        # Sessão de Configuração da Janela
+        # ==========================================
+        self._apply_window_flags()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
-        self.old_pos = None
-        self._initializing = True
+        self.setWindowOpacity(0.0)
 
         self.video_label = QLabel(self)
         self.video_label.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setStyleSheet(
+            "color: white; font-weight: bold; background: transparent;"
+        )
 
         # ==========================================
         # Sessão de Toolbar e Sinais
@@ -150,420 +174,1022 @@ class PipCameraWidget(QWidget):
         self.controls_container.avatar_toggled.connect(self.toggle_avatar)
         self.controls_container.format_toggled.connect(self.toggle_format)
         self.controls_container.border_mode_toggled.connect(self.toggle_border_mode)
-
+        self.controls_container.border_visibility_toggled.connect(
+            self.toggle_border_visibility
+        )
+        self.controls_container.update_tooltips(self.config_manager.get("hotkeys", {}))
         self.controls_container.hide()
+
+        self.curr_w, self.curr_h = compute_dimensions(self.base_width, self.mode)
         self.update_ui_geometry()
+        self._recompute_border_color()
+        self._sync_toolbar_states()
 
         # ==========================================
-        # Sessão de Inicialização de Câmera e Timers
+        # Áudio Compartilhado e Captura Assíncrona
         # ==========================================
-        from classes.core.device_manager import DeviceManager
-        self.cap = DeviceManager.open_camera(self.cam_index)
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_frame)
-        self.timer.start(30)
+        if self.border_mode == "Sinalizador de Áudio" and self.mic_device != -1:
+            self._attach_audio()
 
-        # Timer para retomar o preview após mover o widget
-        self.resume_timer = QTimer()
-        self.resume_timer.setSingleShot(True)
-        self.resume_timer.timeout.connect(self.resume_preview)
+        self.camera_worker = CameraWorker(
+            cam_index=self.cam_index,
+            zoom=self.zoom,
+            pan_x=self.pan_x,
+            pan_y=self.pan_y,
+            target_w=self.curr_w,
+            target_h=self.curr_h,
+            mirror=self.mirror_video,
+            fps=30,
+        )
+        self.camera_worker.frame_ready.connect(self._on_frame_ready)
+        self.camera_worker.status_changed.connect(self._on_camera_status_changed)
+
+        if self.use_avatar and self.avatar_pixmap:
+            self.camera_worker.set_paused(
+                True, release_device=not self.keep_camera_on_avatar
+            )
+            self._render_avatar_if_needed()
+
+        self.camera_worker.start()
 
         # Conecta aos sinais globais do launcher gerados pelo HotkeyManager
-        if hasattr(self.launcher, "shortcut_manager"):
-            mgr = self.launcher.shortcut_manager
-            mgr.resize_signal.connect(self.resize_widget)
-            mgr.toggle_signal.connect(self.toggle_visibility)
-            mgr.toggle_avatar_signal.connect(self.toggle_avatar)
-            mgr.toggle_mic_signal.connect(self.toggle_mic)
-            mgr.toggle_camera_signal.connect(self.toggle_camera)
-            mgr.toggle_format_signal.connect(self.toggle_format)
-            mgr.toggle_border_mode_signal.connect(self.toggle_border_mode)
-            mgr.toggle_border_visibility_signal.connect(self.toggle_border_visibility)
+        self._connect_shortcuts()
 
     # ==========================================
-    # Sessão de Ações (Toggles e Controles)
+    # Sessão de Inicialização Auxiliar
     # ==========================================
 
-    def _on_audio_level_changed(self, level):
-        """Atualiza a variável local de nível de áudio ao receber do Analyzer."""
+    def _apply_window_flags(self):
+        flags = (
+            Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+        )
+        if self.click_through:
+            flags |= Qt.WindowType.WindowTransparentForInput
+        self.setWindowFlags(flags)
+
+    def _load_avatar_pixmap(self, path: str, allow_default: bool = False):
+        self.avatar_path = path or ""
+        self._avatar_cache_key = None
+        self._avatar_cached_pixmap = None
+        if self.avatar_path and os.path.exists(self.avatar_path):
+            pix = QPixmap(self.avatar_path)
+            if not pix.isNull():
+                self.avatar_pixmap = pix
+                if allow_default:
+                    self.use_avatar = True
+                return
+        self.avatar_pixmap = None
+        if not self.avatar_pixmap:
+            self.use_avatar = False
+
+    def _attach_audio(self):
+        if self.mic_device == -1:
+            return
+        if self._audio_acquired_device == self.mic_device and self.audio_analyzer:
+            return
+        self._detach_audio()
+        analyzer = SharedAudioManager.acquire(self.mic_device, self.audio_sensitivity)
+        if analyzer is not None:
+            self.audio_analyzer = analyzer
+            self._audio_acquired_device = self.mic_device
+            self.audio_analyzer.level_changed.connect(self._on_audio_level_changed)
+
+    def _detach_audio(self):
+        if self.audio_analyzer is not None:
+            try:
+                self.audio_analyzer.level_changed.disconnect(
+                    self._on_audio_level_changed
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
+            self.audio_analyzer = None
+        if self._audio_acquired_device is not None:
+            SharedAudioManager.release(self._audio_acquired_device)
+            self._audio_acquired_device = None
+        self.audio_level = 0.0
+
+    def _connect_shortcuts(self):
+        if not hasattr(self.launcher, "shortcut_manager"):
+            return
+        mgr = self.launcher.shortcut_manager
+        mgr.resize_signal.connect(self._hk_resize)
+        mgr.toggle_signal.connect(self.toggle_visibility)
+        mgr.toggle_avatar_signal.connect(self._hk_toggle_avatar)
+        mgr.toggle_mic_signal.connect(self._hk_toggle_mic)
+        mgr.toggle_camera_signal.connect(self._hk_toggle_camera)
+        mgr.toggle_format_signal.connect(self._hk_toggle_format)
+        mgr.toggle_border_mode_signal.connect(self._hk_toggle_border_mode)
+        mgr.toggle_border_visibility_signal.connect(self._hk_toggle_border_visibility)
+        if hasattr(mgr, "toggle_click_through_signal"):
+            mgr.toggle_click_through_signal.connect(self.toggle_click_through)
+
+    def _disconnect_shortcuts(self):
+        if not hasattr(self.launcher, "shortcut_manager"):
+            return
+        mgr = self.launcher.shortcut_manager
+        connections = [
+            (mgr.resize_signal, self._hk_resize),
+            (mgr.toggle_signal, self.toggle_visibility),
+            (mgr.toggle_avatar_signal, self._hk_toggle_avatar),
+            (mgr.toggle_mic_signal, self._hk_toggle_mic),
+            (mgr.toggle_camera_signal, self._hk_toggle_camera),
+            (mgr.toggle_format_signal, self._hk_toggle_format),
+            (mgr.toggle_border_mode_signal, self._hk_toggle_border_mode),
+            (mgr.toggle_border_visibility_signal, self._hk_toggle_border_visibility),
+        ]
+        if hasattr(mgr, "toggle_click_through_signal"):
+            connections.append(
+                (mgr.toggle_click_through_signal, self.toggle_click_through)
+            )
+        for sig, slot in connections:
+            try:
+                sig.disconnect(slot)
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    def _should_handle_hotkey(self) -> bool:
+        """
+        No modo multi-câmera com hotkey_focus_only ativo, aplica atalhos apenas
+        ao widget focado ou sob o ponteiro do mouse.
+        """
+        if not self.hotkey_focus_only:
+            return True
+        active_pips = getattr(self.launcher, "active_pips", [])
+        if len(active_pips) <= 1:
+            return True
+        return self.isActiveWindow() or self.underMouse()
+
+    def _hk_resize(self, delta: int):
+        if self._should_handle_hotkey():
+            self.resize_widget(delta)
+
+    def _hk_toggle_avatar(self):
+        if self._should_handle_hotkey():
+            self.toggle_avatar()
+
+    def _hk_toggle_mic(self):
+        if self._should_handle_hotkey():
+            self.toggle_mic()
+
+    def _hk_toggle_camera(self):
+        if self._should_handle_hotkey():
+            self.toggle_camera()
+
+    def _hk_toggle_format(self):
+        if self._should_handle_hotkey():
+            self.toggle_format()
+
+    def _hk_toggle_border_mode(self):
+        if self._should_handle_hotkey():
+            self.toggle_border_mode()
+
+    def _hk_toggle_border_visibility(self):
+        if self._should_handle_hotkey():
+            self.toggle_border_visibility()
+
+    # ==========================================
+    # Sessão de Renderização (Vídeo e Avatar Cacheado)
+    # ==========================================
+
+    def _recompute_border_color(self) -> bool:
+        """Recalcula a cor efetiva da borda; retorna True se a cor mudou."""
+        if self.border_mode == "Sinalizador de Áudio":
+            if self.is_mic_muted:
+                new_color = "#e74c3c"
+            else:
+                new_color = (
+                    "#2ecc71" if self.audio_level > self.audio_threshold else "#2d2d2d"
+                )
+        else:
+            new_color = self.border_color
+
+        changed = new_color != self.current_border_color
+        self.current_border_color = new_color
+        return changed
+
+    def _sync_toolbar_states(self):
+        self.controls_container.update_states(
+            is_mic_muted=self.is_mic_muted,
+            use_avatar=self.use_avatar,
+            is_audio_mode=(self.border_mode == "Sinalizador de Áudio"),
+            show_border=self.show_border,
+        )
+
+    def _on_audio_level_changed(self, level: float):
         self.audio_level = level
+        if self._recompute_border_color():
+            if self.use_avatar and self.avatar_pixmap:
+                self._render_avatar_if_needed()
+            elif self._last_video_image is not None:
+                self._paint_video_image(self._last_video_image)
+
+    def _cancel_crossfade(self):
+        if self._crossfade_anim is not None:
+            self._crossfade_anim.stop()
+            self._crossfade_anim = None
+        self._crossfade_from = None
+        self._crossfade_progress = 1.0
+        self._pending_camera_crossfade = False
+
+    def _start_crossfade(self, from_pix: QPixmap | None, duration_ms: int = 240):
+        if self._crossfade_anim is not None:
+            self._crossfade_anim.stop()
+            self._crossfade_anim = None
+        if from_pix is None or from_pix.isNull() or not self.isVisible():
+            self._crossfade_from = None
+            self._crossfade_progress = 1.0
+            return
+        self._crossfade_from = from_pix.copy()
+        self._crossfade_progress = 0.0
+        anim = QVariantAnimation(self)
+        anim.setDuration(duration_ms)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(self._on_crossfade_tick)
+        anim.finished.connect(self._on_crossfade_finished)
+        self._crossfade_anim = anim
+        anim.start()
+
+    def _on_crossfade_tick(self, progress: float):
+        self._crossfade_progress = float(progress)
+        if self._current_pixmap is not None:
+            self._present_pixmap(self._current_pixmap)
+
+    def _on_crossfade_finished(self):
+        self._crossfade_anim = None
+        self._crossfade_from = None
+        self._crossfade_progress = 1.0
+        if self._current_pixmap is not None:
+            self.video_label.setText("")
+            self.video_label.setPixmap(self._current_pixmap)
+
+    def _present_pixmap(self, pixmap: QPixmap):
+        self._current_pixmap = pixmap
+        if (
+            self._crossfade_from is not None
+            and not self._crossfade_from.isNull()
+            and self._crossfade_progress < 1.0
+        ):
+            display = blend_pixmaps(
+                self._crossfade_from, pixmap, self._crossfade_progress
+            )
+        else:
+            display = pixmap
+        self.video_label.setText("")
+        self.video_label.setPixmap(display)
+
+    def _on_frame_ready(self, qimage: QImage):
+        """Recebe frame já processado da CameraWorker e aplica a máscara na UI."""
+        try:
+            if not self.use_avatar and self.isVisible():
+                self._last_video_image = qimage
+                if self._pending_camera_crossfade:
+                    self._pending_camera_crossfade = False
+                    self._start_crossfade(self._crossfade_from)
+                self._paint_video_image(qimage)
+        finally:
+            self.camera_worker.mark_frame_consumed()
+
+    def _on_camera_status_changed(self, connected: bool, message: str):
+        self._camera_connected = connected
+        self._status_message = message
+        if not connected and not self.use_avatar:
+            self._cancel_crossfade()
+            self.video_label.setPixmap(QPixmap())
+            self.video_label.setText(message or "Câmera sem sinal")
+
+    def _paint_video_image(self, qimage: QImage):
+        pixmap = VideoProcessor.create_masked_pixmap(
+            qimage,
+            self.curr_w,
+            self.curr_h,
+            self.mode,
+            self.current_border_color,
+            border_width=self.border_width,
+            show_border=self.show_border,
+        )
+        self._present_pixmap(pixmap)
+
+    def _render_avatar_if_needed(self):
+        """Renderiza o avatar somente quando algum parâmetro visual muda (CPU ~0% parado)."""
+        if not self.use_avatar or not self.avatar_pixmap:
+            return
+
+        cache_key = (
+            self.avatar_path,
+            self.avatar_zoom,
+            self.avatar_pan_x,
+            self.avatar_pan_y,
+            self.curr_w,
+            self.curr_h,
+            self.mode,
+            self.current_border_color,
+            self.border_width,
+            self.show_border,
+        )
+        if cache_key == self._avatar_cache_key and self._avatar_cached_pixmap is not None:
+            self._present_pixmap(self._avatar_cached_pixmap)
+            return
+
+        qimage = process_avatar(
+            self.avatar_pixmap,
+            self.avatar_zoom,
+            self.avatar_pan_x,
+            self.avatar_pan_y,
+            self.curr_w,
+            self.curr_h,
+        )
+        pixmap = VideoProcessor.create_masked_pixmap(
+            qimage,
+            self.curr_w,
+            self.curr_h,
+            self.mode,
+            self.current_border_color,
+            border_width=self.border_width,
+            show_border=self.show_border,
+        )
+        self._avatar_cache_key = cache_key
+        self._avatar_cached_pixmap = pixmap
+        self._present_pixmap(pixmap)
+
+    def _push_worker_params(self):
+        if hasattr(self, "camera_worker") and self.camera_worker is not None:
+            self.camera_worker.update_params(
+                zoom=self.zoom,
+                pan_x=self.pan_x,
+                pan_y=self.pan_y,
+                target_w=self.curr_w,
+                target_h=self.curr_h,
+                mirror=self.mirror_video,
+            )
+
+    def _refresh_display(self):
+        self._recompute_border_color()
+        self._sync_toolbar_states()
+        if self.use_avatar and self.avatar_pixmap:
+            self._render_avatar_if_needed()
+        elif self._last_video_image is not None:
+            self._paint_video_image(self._last_video_image)
+
+    # ==========================================
+    # Sessão de Ações (Toggles e Live Sync)
+    # ==========================================
+
+    def apply_live_settings(self, settings: dict):
+        """
+        Aplica alterações feitas no Launcher em tempo real no widget aberto,
+        sem necessidade de fechar e reabrir a câmera.
+        """
+        if "border_color" in settings:
+            self.border_color = settings["border_color"] or "#4d6fc4"
+        if "border_width" in settings:
+            self.border_width = float(settings["border_width"])
+        if "show_border" in settings:
+            self.show_border = bool(settings["show_border"])
+        if "mirror_video" in settings:
+            self.mirror_video = bool(settings["mirror_video"])
+        if "snap_to_edges" in settings:
+            self.snap_to_edges = bool(settings["snap_to_edges"])
+        if "hide_toolbar" in settings:
+            self.hide_toolbar_flag = bool(settings["hide_toolbar"])
+            if self.hide_toolbar_flag:
+                self.controls_container.hide()
+        if "keep_camera_on_avatar" in settings:
+            self.keep_camera_on_avatar = bool(settings["keep_camera_on_avatar"])
+            if self.use_avatar:
+                self.camera_worker.set_paused(
+                    True, release_device=not self.keep_camera_on_avatar
+                )
+        if "hotkey_focus_only" in settings:
+            self.hotkey_focus_only = bool(settings["hotkey_focus_only"])
+        if "audio_sensitivity" in settings:
+            self.audio_sensitivity = float(settings["audio_sensitivity"])
+            SharedAudioManager.set_sensitivity(self.audio_sensitivity)
+        if "audio_threshold" in settings:
+            self.audio_threshold = float(settings["audio_threshold"])
+        if "avatar_path" in settings and settings["avatar_path"] != self.avatar_path:
+            self._load_avatar_pixmap(settings["avatar_path"])
+        if "avatar_zoom" in settings:
+            self.avatar_zoom = int(settings["avatar_zoom"])
+        if "avatar_pan_x" in settings:
+            self.avatar_pan_x = int(settings["avatar_pan_x"])
+        if "avatar_pan_y" in settings:
+            self.avatar_pan_y = int(settings["avatar_pan_y"])
+        if "hotkeys" in settings:
+            self.controls_container.update_tooltips(settings["hotkeys"])
+
+        # Zoom/pan/tamanho da câmera só se aplicam se for a mesma câmera selecionada no Launcher
+        size_changed = False
+        if settings.get("target_cam_index") == self.cam_index:
+            if "zoom" in settings:
+                self.zoom = int(settings["zoom"])
+            if "pan_x" in settings:
+                self.pan_x = int(settings["pan_x"])
+            if "pan_y" in settings:
+                self.pan_y = int(settings["pan_y"])
+            if "size" in settings:
+                min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+                clamped_size = max(
+                    min_base, min(MAX_WIDGET_SIZE, int(settings["size"]))
+                )
+                if clamped_size != self.base_width:
+                    self.base_width = clamped_size
+                    size_changed = True
+
+        if size_changed:
+            self.update_ui_geometry()
+        else:
+            self._push_worker_params()
+            self._refresh_display()
 
     def toggle_avatar(self):
-        """Alterna a visualização entre a Câmera e a Imagem de Avatar."""
+        """Alterna a visualização entre a Câmera e a Imagem de Avatar com cross-fade suave."""
         if self.avatar_pixmap and not self.avatar_pixmap.isNull():
+            prev_pix = self.video_label.pixmap()
+            if prev_pix.isNull() and self._current_pixmap is not None:
+                prev_pix = self._current_pixmap
+
             self.use_avatar = not self.use_avatar
+            if self.use_avatar:
+                self._pending_camera_crossfade = False
+                self.camera_worker.set_paused(
+                    True,
+                    release_device=not self.keep_camera_on_avatar,
+                    release_delay_s=0.0 if self.keep_camera_on_avatar else 10.0,
+                )
+                self._start_crossfade(prev_pix)
+                self._refresh_display()
+            else:
+                self.camera_worker.set_paused(False, release_device=False)
+                if self.keep_camera_on_avatar and self._last_video_image is not None:
+                    self._start_crossfade(prev_pix)
+                    self._refresh_display()
+                else:
+                    # Aguarda o 1º frame real da webcam reaberta mantendo o avatar até dissolver
+                    self._cancel_crossfade()
+                    if not prev_pix.isNull() and self.isVisible():
+                        self._crossfade_from = prev_pix.copy()
+                        self._pending_camera_crossfade = True
+                    self._recompute_border_color()
+                    self._sync_toolbar_states()
             self.store_current_state()
 
     def toggle_mic(self):
         """Muta/Desmuta visualmente o microfone, forçando a borda a ficar vermelha."""
         self.is_mic_muted = not self.is_mic_muted
+        self._refresh_display()
+        self.store_current_state()
+
+    def toggle_mirror(self):
+        """Alterna o espelhamento horizontal do vídeo."""
+        self.mirror_video = not self.mirror_video
+        self._push_worker_params()
         self.store_current_state()
 
     def toggle_camera(self):
-        """
-        Pula para a próxima câmera ativa disponível no sistema, 
-        ignorando as que foram filtradas nas configurações.
-        """
+        """Pula para a próxima câmera ativa disponível no sistema."""
         try:
-            from classes.core.device_manager import DeviceManager
-
-            configs = self.config_manager.reload()
+            configs = self.config_manager.configs
             ignored = configs.get("ignored_cameras", [])
 
             new_index, new_cam_name = DeviceManager.get_next_available_camera(
                 self.cam_index, ignored
             )
 
-            if new_index == -1:
-                print("Nenhuma câmera disponível (todas filtradas ou desconectadas).")
+            if new_index == -1 or new_cam_name is None:
+                logger.info("Nenhuma câmera disponível (todas filtradas ou desconectadas).")
                 return
 
             if new_index != self.cam_index:
-                # Salva o estado atual da câmera que estamos saindo
                 self.store_current_state()
-
                 self.cam_index = new_index
-
-                # Reinicia a captura
-                if self.cap:
-                    self.cap.release()
-
-                import time
-
-                time.sleep(0.1)  # Breve pausa para o hardware liberar a lente
-
-                self.cap = DeviceManager.open_camera(self.cam_index)
-
-                # Limpa buffer inicial da câmera
-                for _ in range(5):
-                    self.cap.grab()
-
-                # Garante que as propriedades de transparência não se percam
-                self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-                self.video_label.setAttribute(
-                    Qt.WidgetAttribute.WA_TranslucentBackground
-                )
-
+                self.cam_name = new_cam_name
                 self.mode_key = f"{new_cam_name}_{self.mode}"
 
-                # Carrega as configurações específicas da nova câmera
                 mode_cfg = configs.get(self.mode_key, configs.get(self.mode, {}))
-
-                # Garante que os valores sejam tipos corretos
-                self.base_width = int(mode_cfg.get("size", self.base_width))
+                min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+                self.base_width = max(
+                    min_base,
+                    min(MAX_WIDGET_SIZE, int(mode_cfg.get("size", self.base_width))),
+                )
                 self.zoom = int(mode_cfg.get("zoom", 100))
                 self.pan_x = int(mode_cfg.get("pan_x", 50))
                 self.pan_y = int(mode_cfg.get("pan_y", 50))
+                self.mirror_video = bool(
+                    mode_cfg.get("mirror", configs.get("mirror_video", True))
+                )
 
-                # Avatar zoom/pan (globais)
                 self.avatar_zoom = int(configs.get("avatar_zoom", 100))
                 self.avatar_pan_x = int(configs.get("avatar_pan_x", 50))
                 self.avatar_pan_y = int(configs.get("avatar_pan_y", 50))
 
-                # Aplica a posição salva para esta câmera (se existir)
+                self.update_ui_geometry()
+
                 if "x" in mode_cfg and "y" in mode_cfg:
-                    self.target_pos = QPoint(int(mode_cfg["x"]), int(mode_cfg["y"]))
+                    vx, vy = get_valid_window_pos(
+                        mode_cfg["x"], mode_cfg["y"], self.curr_w, self.curr_h
+                    )
+                    self.target_pos = QPoint(vx, vy)
                     self.move(self.target_pos)
 
-                # Atualiza a interface (tamanho e geometria)
-                self.update_ui_geometry()
-                self.update()  # Força redesenho completo
-                print(
-                    f"Câmera alterada: {new_cam_name} | Zoom: {self.zoom}% | Pan X: {self.pan_x}% | Pan Y: {self.pan_y}%"
+                self._push_worker_params()
+                self.camera_worker.switch_camera(self.cam_index)
+                if self.use_avatar:
+                    self.camera_worker.set_paused(
+                        True, release_device=not self.keep_camera_on_avatar
+                    )
+                self.config_manager.set_global("last_camera_name", new_cam_name)
+                self.update()
+                logger.info(
+                    "Câmera alterada: %s | Zoom: %s%% | Pan: (%s%%, %s%%)",
+                    new_cam_name,
+                    self.zoom,
+                    self.pan_x,
+                    self.pan_y,
                 )
         except Exception as e:  # noqa: BLE001
-            print(f"Erro ao trocar câmera: {e}")
+            logger.error("Erro ao trocar câmera: %s", e)
 
-    def toggle_format(self):
-        """Alterna entre os formatos disponíveis da janela: Círculo, 1:1, 4:3."""
-        modes = ["Círculo", "1:1 (Quadrado)", "4:3 (Retângulo)"]
-        try:
-            current_idx = modes.index(self.mode)
-            next_idx = (current_idx + 1) % len(modes)
-        except ValueError:
-            next_idx = 0
+    def set_format(self, new_mode: str):
+        """Define diretamente o formato geométrico do widget."""
+        if new_mode == self.mode or new_mode not in SUPPORTED_MODES:
+            return
 
-        # Salva o estado atual ANTES de trocar o formato
         self.store_current_state()
+        self.mode = new_mode
 
-        self.mode = modes[next_idx]
-
-        # Atualiza a chave de modo (mantendo a câmera atual)
-        cam_name = self.mode_key.split("_")[0] if "_" in self.mode_key else ""
-        if not cam_name:
-            # Fallback caso a chave esteja mal formatada
-            from classes.core.device_manager import DeviceManager
-
+        if not self.cam_name:
             all_cams = DeviceManager.get_cameras()
-            cam_name = (
-                all_cams[self.cam_index] if self.cam_index < len(all_cams) else ""
+            self.cam_name = (
+                all_cams[self.cam_index]
+                if 0 <= self.cam_index < len(all_cams)
+                else ""
             )
 
-        self.mode_key = f"{cam_name}_{self.mode}"
-
-        # Carrega as configurações salvas para este novo formato/câmera
+        self.mode_key = f"{self.cam_name}_{self.mode}"
         configs = self.config_manager.configs
         mode_cfg = configs.get(self.mode_key, configs.get(self.mode, {}))
-
-        self.base_width = int(mode_cfg.get("size", self.base_width))
+        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+        self.base_width = max(
+            min_base,
+            min(MAX_WIDGET_SIZE, int(mode_cfg.get("size", self.base_width))),
+        )
         self.zoom = int(mode_cfg.get("zoom", 100))
         self.pan_x = int(mode_cfg.get("pan_x", 50))
         self.pan_y = int(mode_cfg.get("pan_y", 50))
-
-        # Avatar zoom/pan (globais)
         self.avatar_zoom = int(configs.get("avatar_zoom", 100))
         self.avatar_pan_x = int(configs.get("avatar_pan_x", 50))
         self.avatar_pan_y = int(configs.get("avatar_pan_y", 50))
 
         self.update_ui_geometry()
+        self._push_worker_params()
+        self._refresh_display()
         self.config_manager.set_global("last_mode", self.mode)
-        print(f"Formato alterado para: {self.mode}")
+        logger.info("Formato alterado para: %s", self.mode)
+
+    def toggle_format(self):
+        """Alterna ciclicamente entre todos os formatos suportados."""
+        try:
+            current_idx = SUPPORTED_MODES.index(self.mode)
+            next_idx = (current_idx + 1) % len(SUPPORTED_MODES)
+        except ValueError:
+            next_idx = 0
+        self.set_format(SUPPORTED_MODES[next_idx])
 
     def toggle_border_mode(self):
         """Alterna entre 'Cor Sólida' e 'Sinalizador de Áudio' (Modo Discord)."""
         if self.border_mode == "Cor Sólida":
             self.border_mode = "Sinalizador de Áudio"
-            if not self.audio_analyzer and self.mic_device != -1:
-                from classes.core.audio_analyzer import AudioAnalyzer
-
-                self.audio_analyzer = AudioAnalyzer(self.mic_device)
-                self.audio_analyzer.set_sensitivity(self.audio_sensitivity)
-                self.audio_analyzer.level_changed.connect(self._on_audio_level_changed)
-                self.audio_analyzer.start()
-            elif self.audio_analyzer:
-                self.audio_analyzer.start()
+            self._attach_audio()
         else:
             self.border_mode = "Cor Sólida"
-            if self.audio_analyzer:
-                self.audio_analyzer.stop()
+            self._detach_audio()
 
+        self._refresh_display()
         self.config_manager.set_global("border_mode", self.border_mode)
-        print(f"Modo de borda alterado para: {self.border_mode}")
+        logger.info("Modo de borda alterado para: %s", self.border_mode)
 
     def toggle_border_visibility(self):
-        """Ativa ou desativa a renderização visual da borda."""
+        """Ativa ou desativa a renderização visual da borda e persiste a preferência."""
         self.show_border = not self.show_border
+        self._refresh_display()
+        self.config_manager.set_global("show_border", self.show_border)
+
+    def toggle_click_through(self):
+        """
+        Alterna o modo Click-Through (travar posição e atravessar cliques do mouse).
+        """
+        self.click_through = not self.click_through
+        was_visible = self.isVisible()
+        current_pos = self.pos()
+        self.controls_container.hide()
+        self._apply_window_flags()
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        if was_visible:
+            self.show()
+            self.move(current_pos)
+        self.config_manager.set_global("click_through", self.click_through)
+        logger.info("Modo Click-Through: %s", self.click_through)
+
+    def _start_fade(
+        self,
+        start_val: float,
+        end_val: float,
+        duration_ms: int,
+        curve: QEasingCurve.Type,
+        on_finished=None,
+    ):
+        if self._fade_anim is not None:
+            self._fade_anim.stop()
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(duration_ms)
+        anim.setStartValue(float(start_val))
+        anim.setEndValue(float(end_val))
+        anim.setEasingCurve(curve)
+        if on_finished is not None:
+            anim.finished.connect(on_finished)
+        self._fade_anim = anim
+        anim.start()
 
     def toggle_visibility(self):
-        """Esconde ou mostra a janela inteira, respeitando posições na tela."""
+        """Esconde ou mostra a janela com animação suave de fade in/out."""
+        if self._closing_with_fade:
+            return
+
         if self.isVisible():
-            # Antes de esconder, garantimos que a posição atual está salva no target_pos
             self.target_pos = self.pos()
-            self.hide()
+            self._start_fade(
+                self.windowOpacity(),
+                0.0,
+                150,
+                QEasingCurve.Type.InCubic,
+                on_finished=self._on_fade_out_finished,
+            )
         else:
-            # Ao mostrar, forçamos o movimento para a posição exata onde estava
+            self.setWindowOpacity(0.0)
             self.show()
             self.move(self.target_pos)
             self.activateWindow()
+            if not self.use_avatar:
+                self.camera_worker.set_paused(False, release_device=False)
+            self._start_fade(0.0, 1.0, 180, QEasingCurve.Type.OutCubic)
+
+    def _on_fade_out_finished(self):
+        self.hide()
+        if not self.use_avatar:
+            self.camera_worker.set_paused(True, release_device=False)
 
     # ==========================================
-    # Sessão de Geometria e Eventos
+    # Sessão de Geometria, Snap e Persistência
     # ==========================================
 
     def showEvent(self, event):
-        """Gatilho acionado assim que a janela é exibida."""
         super().showEvent(event)
+        was_initializing = self._initializing
         self.move(self.target_pos)
         self.activateWindow()
         self.raise_()
         self._initializing = False
+        if self.use_avatar and self.avatar_pixmap:
+            self._render_avatar_if_needed()
+        if was_initializing:
+            self._start_fade(0.0, 1.0, 180, QEasingCurve.Type.OutCubic)
+        elif self.windowOpacity() < 0.05 and (
+            self._fade_anim is None
+            or self._fade_anim.state() != QPropertyAnimation.State.Running
+        ):
+            self._start_fade(0.0, 1.0, 160, QEasingCurve.Type.OutCubic)
 
     def update_ui_geometry(self):
         """
-        Recalcula as proporções reais da janela com base no modo (Círculo, Retângulo)
-        e reposiciona a Toolbar no centro exato.
+        Recalcula proporções reais da janela com base no formato e adapta/centraliza
+        a FloatingToolbar para caber mesmo em widgets pequenos.
         """
-        h_ratio = 0.75 if "4:3" in self.mode else 1.0
-        self.curr_w = self.base_width
-        self.curr_h = int(self.base_width * h_ratio)
-
+        self._cancel_crossfade()
+        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+        self.base_width = max(min_base, min(MAX_WIDGET_SIZE, int(self.base_width)))
+        self.curr_w, self.curr_h = compute_dimensions(self.base_width, self.mode)
         self.setFixedSize(self.curr_w, self.curr_h)
         self.video_label.setGeometry(0, 0, self.curr_w, self.curr_h)
 
-        container_w, container_h = 175, 85
-
-        # Centraliza o container de botões exatamente no meio do widget
+        container_w, container_h = self.controls_container.adapt_to_size(
+            self.curr_w, self.curr_h, mode=self.mode
+        )
         self.controls_container.setGeometry(
             int((self.curr_w - container_w) / 2),
             int((self.curr_h - container_h) / 2),
             container_w,
             container_h,
         )
+        self._push_worker_params()
         if not self._initializing:
+            self._refresh_display()
             self.store_current_state()
 
-    def resize_widget(self, delta):
-        """Aumenta ou diminui a janela respeitando os limites mínimo e máximo."""
-        new_size = self.base_width + delta
-        if 200 <= new_size <= 800:
+    def resize_widget(self, delta: int):
+        """Aumenta ou diminui a janela garantindo mínimo de 120x120 em todos os formatos."""
+        min_base = min_base_size_for_mode(self.mode, MIN_WIDGET_SIZE)
+        new_size = max(min_base, min(MAX_WIDGET_SIZE, self.base_width + int(delta)))
+        if new_size != self.base_width:
             self.base_width = new_size
             self.update_ui_geometry()
 
+    def _apply_magnetic_snap(self, x: int, y: int) -> tuple[int, int]:
+        """Encaixa o widget suavemente nas bordas/cantos da tela onde ele está."""
+        if not self.snap_to_edges:
+            return x, y
+
+        center = QPoint(x + self.curr_w // 2, y + self.curr_h // 2)
+        target_screen = None
+        for screen in QGuiApplication.screens():
+            if screen.geometry().contains(center):
+                target_screen = screen
+                break
+        if target_screen is None:
+            target_screen = QGuiApplication.primaryScreen()
+        if target_screen is None:
+            return x, y
+
+        geo = target_screen.availableGeometry()
+        left_edge = geo.x() + SNAP_MARGIN
+        right_edge = geo.x() + geo.width() - self.curr_w - SNAP_MARGIN
+        top_edge = geo.y() + SNAP_MARGIN
+        bottom_edge = geo.y() + geo.height() - self.curr_h - SNAP_MARGIN
+
+        if abs(x - left_edge) <= SNAP_THRESHOLD or abs(x - geo.x()) <= SNAP_THRESHOLD:
+            x = left_edge
+        elif (
+            abs(x - right_edge) <= SNAP_THRESHOLD
+            or abs((x + self.curr_w) - (geo.x() + geo.width())) <= SNAP_THRESHOLD
+        ):
+            x = right_edge
+
+        if abs(y - top_edge) <= SNAP_THRESHOLD or abs(y - geo.y()) <= SNAP_THRESHOLD:
+            y = top_edge
+        elif (
+            abs(y - bottom_edge) <= SNAP_THRESHOLD
+            or abs((y + self.curr_h) - (geo.y() + geo.height())) <= SNAP_THRESHOLD
+        ):
+            y = bottom_edge
+
+        return x, y
+
     def store_current_state(self):
         """
-        Persiste no ConfigManager o estado atual do widget (Posição, tamanho, pan).
+        Persiste no ConfigManager o estado atual do widget em lote (1 debounce).
+        Suporta coordenadas negativas em monitores secundários (esquerda/acima).
         """
-        # Ignora apenas se a janela ainda não foi posicionada (coordenadas negativas)
-        if self.x() < 0 or self.y() < 0:
+        if self._initializing:
             return
         self.target_pos = self.pos()
-        self.config_manager.set_mode(
-            self.mode_key,
-            self.base_width,
-            self.zoom,
-            self.pan_x,
-            self.pan_y,
-            self.x(),
-            self.y(),
+        global_updates = {
+            "use_avatar": self.use_avatar,
+            "avatar_zoom": self.avatar_zoom,
+            "avatar_pan_x": self.avatar_pan_x,
+            "avatar_pan_y": self.avatar_pan_y,
+            "show_border": self.show_border,
+            "border_mode": self.border_mode,
+            "border_color": self.border_color,
+            "border_width": int(self.border_width),
+            "mirror_video": self.mirror_video,
+            "starts_muted": self.is_mic_muted,
+            "last_mode": self.mode,
+        }
+        if self.cam_name:
+            global_updates["last_camera_name"] = self.cam_name
+
+        self.config_manager.update_many(
+            global_updates=global_updates,
+            mode_key=self.mode_key,
+            mode_updates={
+                "size": self.base_width,
+                "zoom": self.zoom,
+                "pan_x": self.pan_x,
+                "pan_y": self.pan_y,
+                "x": self.x(),
+                "y": self.y(),
+                "mirror": self.mirror_video,
+            },
         )
-        self.config_manager.set_global("use_avatar", self.use_avatar)
-        self.config_manager.set_global("avatar_zoom", self.avatar_zoom)
-        self.config_manager.set_global("avatar_pan_x", self.avatar_pan_x)
-        self.config_manager.set_global("avatar_pan_y", self.avatar_pan_y)
 
     # ==========================================
-    # Sessão de Processamento Gráfico
-    # ==========================================
-
-    def update_frame(self):
-        """
-        Loop de renderização principal chamado pelo QTimer a cada ~30ms.
-        Pega o novo frame (ou avatar), processa as cores de borda (áudio/mudo),
-        gera as máscaras e exibe no QLabel.
-        """
-        # Lógica visual para modo de áudio
-        if self.border_mode == "Sinalizador de Áudio":
-            if self.is_mic_muted:
-                self.current_border_color = "#e74c3c" # Vermelho
-            else:
-                # Verde vivo se passar o threshold, cinza escuro caso contrário
-                self.current_border_color = (
-                    "#2ecc71" if self.audio_level > self.audio_threshold else "#2d2d2d"
-                )
-        else:
-            self.current_border_color = self.border_color
-
-        if self.use_avatar and self.avatar_pixmap:
-            from classes.core.video_processor import process_avatar
-
-            qimage = process_avatar(
-                self.avatar_pixmap,
-                self.avatar_zoom,
-                self.avatar_pan_x,
-                self.avatar_pan_y,
-                self.curr_w,
-                self.curr_h,
-            )
-            pixmap = VideoProcessor.create_masked_pixmap(
-                qimage,
-                self.curr_w,
-                self.curr_h,
-                self.mode,
-                self.current_border_color,
-                show_border=self.show_border,
-            )
-        else:
-            ret, frame = self.cap.read()
-            if not ret:
-                return
-            qimage = VideoProcessor.process_frame(
-                frame, self.zoom, self.pan_x, self.pan_y, self.curr_w, self.curr_h
-            )
-            pixmap = VideoProcessor.create_masked_pixmap(
-                qimage,
-                self.curr_w,
-                self.curr_h,
-                self.mode,
-                self.current_border_color,
-                show_border=self.show_border,
-            )
-
-        self.video_label.setPixmap(pixmap)
-
-    def resume_preview(self):
-        """Retoma o processamento de frames após o movimento (para evitar stutters)."""
-        if self.isVisible() and self.cap:
-            self.timer.start(30)
-
-    # ==========================================
-    # Sessão de Controles de Mouse / Teclado
+    # Sessão de Controles de Mouse / Teclado / Menu
     # ==========================================
 
     def enterEvent(self, event):
-        """Mostra a Toolbar quando o mouse entra."""
-        if not self.hide_toolbar_flag:
-            self.controls_container.show()
+        if not self.hide_toolbar_flag and not self.click_through:
+            self.controls_container.fade_in()
 
     def leaveEvent(self, event):
-        """Esconde a Toolbar quando o mouse sai."""
         if not self.hide_toolbar_flag:
-            self.controls_container.hide()
+            self.controls_container.fade_out()
 
     def mousePressEvent(self, event):
-        """Inicia o movimento (drag) do widget."""
         if event.button() == Qt.MouseButton.LeftButton:
             self.old_pos = event.globalPosition().toPoint()
 
     def mouseMoveEvent(self, event):
-        """Atualiza a posição da janela durante o arraste."""
-        if self.old_pos:
-            # Pausa o processamento durante o arrasto para evitar lags gráficos no SO
-            if self.timer.isActive():
-                self.timer.stop()
-
+        """Arraste fluido sem congelar o vídeo (captura roda em thread separada)."""
+        if self.old_pos is not None:
             delta = event.globalPosition().toPoint() - self.old_pos
             self.move(self.x() + delta.x(), self.y() + delta.y())
             self.old_pos = event.globalPosition().toPoint()
 
     def mouseReleaseEvent(self, event):
-        """Encerra o drag e salva a nova posição final."""
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and self.old_pos is not None:
             self.old_pos = None
-            self.resume_timer.start(50)  # Retomada com 50ms de delay
+            snapped_x, snapped_y = self._apply_magnetic_snap(self.x(), self.y())
+            if snapped_x != self.x() or snapped_y != self.y():
+                self.move(snapped_x, snapped_y)
             self.store_current_state()
+
+    def mouseDoubleClickEvent(self, event):
+        """Duplo clique restaura/foca a janela de configuração (Launcher)."""
+        if event.button() == Qt.MouseButton.LeftButton and self.launcher is not None:
+            if hasattr(self.launcher, "restore_from_tray"):
+                self.launcher.restore_from_tray()
+            else:
+                self.launcher.show()
+
+    def wheelEvent(self, event):
+        """
+        Scroll direto no widget:
+        - Scroll normal: redimensiona (±20px)
+        - Ctrl + Scroll: ajusta zoom (±10%)
+        """
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            return
+        step = 1 if delta_y > 0 else -1
+        mods = event.modifiers()
+
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if self.use_avatar:
+                self.avatar_zoom = max(100, min(500, self.avatar_zoom + step * 10))
+            else:
+                self.zoom = max(100, min(500, self.zoom + step * 10))
+                self._push_worker_params()
+            self._refresh_display()
+            self.store_current_state()
+        else:
+            self.resize_widget(step * 20)
+
+    def contextMenuEvent(self, event):
+        """Menu de contexto com clique direito, fade-in suave e ícones SVG."""
+        menu = SmoothMenu(self)
+
+        act_cam = menu.addAction(
+            get_icon("video", COLORS["text_primary"], 15), "Trocar Câmera"
+        )
+        act_cam.triggered.connect(self.toggle_camera)
+
+        format_menu = menu.addMenu(
+            get_icon("frame", COLORS["text_primary"], 15), "Formato"
+        )
+        for fmt in SUPPORTED_MODES:
+            act = QAction(fmt, format_menu)
+            act.setCheckable(True)
+            act.setChecked(fmt == self.mode)
+            act.triggered.connect(lambda _checked=False, m=fmt: self.set_format(m))
+            format_menu.addAction(act)
+
+        act_avatar = menu.addAction(
+            get_icon("user", COLORS["text_primary"], 15), "Modo Avatar"
+        )
+        act_avatar.setCheckable(True)
+        act_avatar.setChecked(self.use_avatar)
+        act_avatar.setEnabled(bool(self.avatar_pixmap))
+        act_avatar.triggered.connect(self.toggle_avatar)
+
+        act_mirror = menu.addAction(
+            get_icon("flip", COLORS["text_primary"], 15), "Espelhar Vídeo"
+        )
+        act_mirror.setCheckable(True)
+        act_mirror.setChecked(self.mirror_video)
+        act_mirror.triggered.connect(self.toggle_mirror)
+
+        menu.addSeparator()
+
+        act_border_mode = menu.addAction(
+            get_icon("headphones", COLORS["text_primary"], 15), "Modo Reativo ao Áudio"
+        )
+        act_border_mode.setCheckable(True)
+        act_border_mode.setChecked(self.border_mode == "Sinalizador de Áudio")
+        act_border_mode.triggered.connect(self.toggle_border_mode)
+
+        act_mic = menu.addAction(
+            get_icon(
+                "mic-off" if self.is_mic_muted else "mic", COLORS["text_primary"], 15
+            ),
+            "Mutar Microfone",
+        )
+        act_mic.setCheckable(True)
+        act_mic.setChecked(self.is_mic_muted)
+        act_mic.triggered.connect(self.toggle_mic)
+
+        act_border_vis = menu.addAction(
+            get_icon("square", COLORS["text_primary"], 15), "Exibir Borda"
+        )
+        act_border_vis.setCheckable(True)
+        act_border_vis.setChecked(self.show_border)
+        act_border_vis.triggered.connect(self.toggle_border_visibility)
+
+        act_lock = menu.addAction(
+            get_icon("lock", COLORS["text_primary"], 15),
+            "Travar Posição (Click-Through)",
+        )
+        act_lock.setCheckable(True)
+        act_lock.setChecked(self.click_through)
+        act_lock.triggered.connect(self.toggle_click_through)
+
+        menu.addSeparator()
+
+        act_setup = menu.addAction(
+            get_icon("settings", COLORS["text_primary"], 15), "Abrir Setup"
+        )
+        act_setup.triggered.connect(
+            lambda: self.launcher.restore_from_tray()
+            if hasattr(self.launcher, "restore_from_tray")
+            else self.launcher.show()
+        )
+
+        act_close = menu.addAction(
+            get_icon("x", COLORS["danger"], 15), "Fechar Widget"
+        )
+        act_close.triggered.connect(self.close_and_return)
+
+        menu.exec(event.globalPos())
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.close_and_return()
 
     # ==========================================
-    # Sessão de Encerramento
+    # Sessão de Encerramento Seguro
     # ==========================================
 
+    def _cleanup_resources(self):
+        """Limpeza idempotente garantida tanto em closeEvent quanto em close_and_return."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
+        self._disconnect_shortcuts()
+        self._cancel_crossfade()
+        if self._fade_anim is not None:
+            self._fade_anim.stop()
+        self.store_current_state()
+        self.config_manager.save_now()
+        self._detach_audio()
+        if hasattr(self, "camera_worker") and self.camera_worker is not None:
+            self.camera_worker.stop()
+
+    def closeEvent(self, event):
+        """Garante liberação de câmera, áudio e sinais em qualquer forma de fechamento."""
+        self._cleanup_resources()
+        super().closeEvent(event)
+
     def close_and_return(self):
-        """
-        Fecha o widget atual limpando recursos e, se aplicável,
-        restaura o Launcher.
-        """
+        """Inicia fade-out suave (150ms) ao fechar e, em paralelo, já inicia a liberação da câmera."""
+        if self._closing_with_fade:
+            return
+        self._closing_with_fade = True
+        self._returning_to_launcher = True
+        self.controls_container.hide()
+        if hasattr(self, "camera_worker") and self.camera_worker is not None:
+            self.camera_worker.request_stop()
+
+        if self.isVisible() and self.windowOpacity() > 0.05:
+            self._start_fade(
+                self.windowOpacity(),
+                0.0,
+                150,
+                QEasingCurve.Type.InCubic,
+                on_finished=self._finalize_close_and_return,
+            )
+        else:
+            self._finalize_close_and_return()
+
+    def _finalize_close_and_return(self):
+        """Executa a limpeza final de recursos, fecha o widget e restaura o Launcher."""
         try:
-            # Desconecta os sinais globais para não receber ordens após fechar
-            if hasattr(self.launcher, "shortcut_manager"):
-                mgr = self.launcher.shortcut_manager
-                try:
-                    mgr.resize_signal.disconnect(self.resize_widget)
-                    mgr.toggle_signal.disconnect(self.toggle_visibility)
-                    mgr.toggle_avatar_signal.disconnect(self.toggle_avatar)
-                    mgr.toggle_mic_signal.disconnect(self.toggle_mic)
-                    mgr.toggle_camera_signal.disconnect(self.toggle_camera)
-                    mgr.toggle_format_signal.disconnect(self.toggle_format)
-                    mgr.toggle_border_mode_signal.disconnect(self.toggle_border_mode)
-                    mgr.toggle_border_visibility_signal.disconnect(
-                        self.toggle_border_visibility
-                    )
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
-            self.store_current_state()
-            if self.audio_analyzer:
-                self.audio_analyzer.stop()
-            if self.cap:
-                self.cap.release()
-
+            self._cleanup_resources()
             self.close()
-            # Se não estiver no modo multi-câmeras, volta para o Launcher principal
-            if not self.config_manager.get("multi_cam_mode", False):
-                self.launcher.refresh_launcher_ui()
-                self.launcher.show()
+            if (
+                not self.config_manager.get("multi_cam_mode", False)
+                and self.launcher is not None
+            ):
+                self.launcher.refresh_launcher_ui(rescan_devices=False)
+                if self.launcher.isVisible():
+                    self.launcher.restart_preview()
+                    self.launcher.activateWindow()
+                elif hasattr(self.launcher, "restore_from_tray"):
+                    self.launcher.restore_from_tray()
+                else:
+                    self.launcher.show()
         except Exception as e:  # noqa: BLE001
-            print(f"Erro ao fechar widget: {e}")
+            logger.error("Erro ao fechar widget: %s", e)
             self.close()
