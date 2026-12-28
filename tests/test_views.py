@@ -508,10 +508,17 @@ class TestPipCameraWidget:
         assert widget.avatar_zoom == 110
 
     def test_toggle_click_through_and_live_settings(self, qtbot, tmp_path):
-        widget, _, _ = self._make_widget(qtbot, tmp_path)
+        widget, _, launcher_mock = self._make_widget(qtbot, tmp_path)
+        widget.show()
+        qtbot.wait(20)
         widget.toggle_click_through()
         assert widget.click_through is True
         assert bool(widget.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        launcher_mock.on_pip_click_through_changed.assert_called_with(widget)
+
+        widget.toggle_click_through()
+        assert widget.click_through is False
+        assert not bool(widget.windowFlags() & Qt.WindowType.WindowTransparentForInput)
 
         widget.apply_live_settings(
             {
@@ -526,6 +533,112 @@ class TestPipCameraWidget:
         assert widget.border_width == 10.0
         assert widget.mirror_video is False
         assert widget.zoom == 180
+
+    def test_avatar_individual_mirror_and_border_settings_in_pip_widget(
+        self, qtbot, tmp_path
+    ):
+        """PipCameraWidget aplica espelhamento, cor de borda e modo de áudio individuais do avatar."""
+        img2 = tmp_path / "avatar2.png"
+        p2 = QPixmap(120, 120)
+        p2.fill(QColor(220, 90, 90))
+        p2.save(str(img2))
+
+        widget, _, _ = self._make_widget(
+            qtbot,
+            tmp_path,
+            size_val=360,
+            mode="16:9 (Widescreen)",
+            use_avatar_default=True,
+            border_mode="Cor Sólida",
+            border_color="#4d6fc4",
+            avatar_mirror=True,
+            avatar_mode="Círculo",
+            avatar_size=240,
+            avatar_border_mode="Cor Sólida",
+            avatar_border_color="#f43f5e",
+        )
+        widget._initializing = False
+        widget.show()
+        qtbot.wait(20)
+
+        assert widget._effective_mode() == "Círculo"
+        assert widget.base_width == 240
+        assert widget.curr_w == 240 and widget.curr_h == 240
+        assert widget._effective_border_mode() == "Cor Sólida"
+        assert widget.current_border_color == "#f43f5e"
+
+        # Alternar para webcam muda apenas a fonte de vídeo, sem alterar shape, tamanho nem borda do widget aberto
+        widget.config_manager.configs["last_mode"] = "16:9 (Widescreen)"
+        widget.config_manager.configs["border_color"] = "#4d6fc4"
+        widget.toggle_avatar()
+        assert widget.use_avatar is False
+        assert widget._effective_mode() == "Círculo"
+        assert widget.base_width == 240
+        assert widget.curr_w == widget.curr_h
+        assert widget.current_border_color == "#f43f5e"
+        # Não sobrescreve configurações globais da câmera/aparência que o usuário não alterou
+        assert widget.config_manager.get("last_mode") == "16:9 (Widescreen)"
+        assert widget.config_manager.get("border_color") == "#4d6fc4"
+
+        widget.toggle_avatar()
+        assert widget.use_avatar is True
+        assert widget._effective_mode() == "Círculo"
+        assert widget.curr_w == widget.curr_h
+
+        # Troca ao vivo para segundo avatar com formato vertical, tamanho próprio e Sinalizador de Áudio próprio
+        with (
+            patch(
+                "classes.views.pip_widget.SharedAudioManager.acquire",
+                return_value=MagicMock(),
+            ) as mock_acq,
+            patch("classes.views.pip_widget.SharedAudioManager.release") as mock_rel,
+        ):
+            widget.mic_device = 0
+            widget.apply_live_settings(
+                {
+                    "avatar_path": str(img2),
+                    "avatar_zoom": 160,
+                    "avatar_mirror": False,
+                    "avatar_mode": "9:16 (Vertical)",
+                    "avatar_size": 320,
+                    "avatar_border_mode": "Sinalizador de Áudio",
+                    "avatar_border_color": "",
+                }
+            )
+            assert widget.avatar_path == str(img2)
+            assert widget.avatar_zoom == 160
+            assert widget.avatar_mirror is False
+            assert widget._effective_mode() == "9:16 (Vertical)"
+            assert widget.base_width == 320
+            assert widget.curr_h > widget.curr_w
+            assert widget._effective_border_mode() == "Sinalizador de Áudio"
+            mock_acq.assert_called_once()
+
+            widget._on_audio_level_changed(0.75)
+            assert widget.current_border_color == "#2ecc71"
+
+            # Alternar formato no widget com avatar customizado muda apenas o shape do avatar
+            widget.toggle_format()
+            assert widget.avatar_mode == "Círculo"
+            assert widget.mode == "Círculo"
+            assert widget.config_manager.get("last_mode") == "16:9 (Widescreen)"
+
+            # Alternar modo da borda no widget com avatar customizado volta para Cor Sólida
+            widget.toggle_border_mode()
+            assert widget.avatar_border_mode == "Cor Sólida"
+            mock_rel.assert_called_once()
+
+            # Espelhar em modo avatar alterna avatar_mirror sem alterar mirror_video
+            prev_vid_mirror = widget.mirror_video
+            widget.toggle_mirror()
+            assert widget.avatar_mirror is True
+            assert widget.mirror_video is prev_vid_mirror
+
+            # Alternar use_avatar ao vivo via Launcher (apply_live_settings)
+            widget.apply_live_settings({"use_avatar": False})
+            assert widget.use_avatar is False
+            widget.apply_live_settings({"use_avatar": True})
+            assert widget.use_avatar is True
 
     def test_toggle_avatar_crossfade_opaque_and_clean(self, qtbot, tmp_path):
         """Alternar entre Câmera e Avatar executa cross-fade 100% opaco e limpa o estado ao terminar."""
@@ -758,7 +871,7 @@ class TestLauncherView:
             l1.check_hotkey_focus_only.setChecked(True)
             l1.check_auto_start.setChecked(True)
             l1.toggle_sidebar()
-            l1.pages.setCurrentIndex(2)
+            l1.pages.setCurrentIndex(l1.PAGE_AUDIO_SYSTEM)
             l1.show()
             qtbot.wait(20)
             l1.resize(1040, 640)
@@ -820,7 +933,7 @@ class TestLauncherView:
             assert l2.check_hotkey_focus_only.isChecked() is True
             assert l2.check_auto_start.isChecked() is True
             assert l2._sidebar_collapsed is True
-            assert l2.pages.currentIndex() == 2
+            assert l2.pages.currentIndex() == l2.PAGE_AUDIO_SYSTEM
             assert l2.width() == 1040
             assert l2.height() == 640
 
@@ -840,7 +953,7 @@ class TestLauncherView:
             assert l2.height() == 600
 
     def test_sidebar_section_switch_fade_in_and_cleanup(self, qtbot):
-        """Alternar entre as 3 sessões da sidebar dispara fade-in no conteúdo e no cabeçalho, limpando os effects ao concluir."""
+        """Alternar entre as 4 sessões da sidebar dispara fade-in no conteúdo e no cabeçalho, limpando os effects ao concluir."""
         with (
             patch(
                 "classes.views.launcher.DeviceManager.get_cameras_with_indices",
@@ -861,20 +974,28 @@ class TestLauncherView:
             launcher.show()
             qtbot.wait(20)
 
-            launcher._switch_page(1)
-            assert launcher.pages.currentIndex() == 1
+            assert launcher.pages.count() == 4
+            assert launcher.nav_avatars.text() == "Avatares"
+
+            launcher._switch_page(launcher.PAGE_AVATARS)
+            assert launcher.pages.currentIndex() == launcher.PAGE_AVATARS
             assert launcher.pages._fade_anim is not None
             assert launcher._header_fade_anim is not None
             assert launcher._page_header_widget.graphicsEffect() is not None
 
             # Troca rápida antes de concluir o fade anterior não deixa effect preso
-            launcher._switch_page(2)
-            assert launcher.pages.currentIndex() == 2
+            launcher._switch_page(launcher.PAGE_APPEARANCE)
+            assert launcher.pages.currentIndex() == launcher.PAGE_APPEARANCE
             assert launcher.pages._fade_anim is not None
 
+            launcher._switch_page(launcher.PAGE_AUDIO_SYSTEM)
+            assert launcher.pages.currentIndex() == launcher.PAGE_AUDIO_SYSTEM
+
             qtbot.wait_until(
-                lambda: launcher.pages._fade_anim is None
-                and launcher._header_fade_anim is None,
+                lambda: (
+                    launcher.pages._fade_anim is None
+                    and launcher._header_fade_anim is None
+                ),
                 timeout=1000,
             )
             assert launcher._page_header_widget.graphicsEffect() is None
@@ -886,8 +1007,13 @@ class TestLauncherView:
                 if inner is not None:
                     assert inner.graphicsEffect() is None
 
-    def test_avatar_options_enable_and_disable_without_hiding(self, qtbot):
-        """Alternar o botão de Avatar habilita/desabilita as opções de enquadramento mantendo-as visíveis."""
+    def test_avatar_options_enable_and_disable_without_hiding(self, qtbot, tmp_path):
+        """Sem avatares os controles ficam visíveis porém desabilitados; ao adicionar foto, habilitam suavemente e ao remover voltam a desabilitar."""
+        img = tmp_path / "avatar_opt.png"
+        pix = QPixmap(120, 120)
+        pix.fill(QColor(100, 130, 220))
+        pix.save(str(img))
+
         with (
             patch(
                 "classes.views.launcher.DeviceManager.get_cameras_with_indices",
@@ -906,20 +1032,23 @@ class TestLauncherView:
             launcher = Launcher()
             qtbot.add_widget(launcher)
             launcher.show()
-            launcher._switch_page(1)
+            launcher._switch_page(launcher.PAGE_AVATARS)
             qtbot.wait_until(lambda: launcher.pages._fade_anim is None, timeout=1000)
 
-            # Sem avatar / desativado: controles visíveis porém desabilitados
+            # Sem avatar na biblioteca: controles visíveis porém desabilitados
             assert launcher.avatar_zoom_slider.isVisible() is True
             assert launcher.avatar_zoom_slider.isEnabled() is False
             assert launcher.avatar_pan_slider.isEnabled() is False
             assert launcher.avatar_pan_x_slider.isEnabled() is False
+            assert launcher.avatar_name_input.isEnabled() is False
+            assert launcher.check_avatar_mirror.isEnabled() is False
+            assert launcher.avatar_border_mode_combo.isEnabled() is False
+            assert launcher.btn_preview_avatar.isEnabled() is False
+            assert launcher.check_use_avatar.isEnabled() is False
 
-            # Ativa com foto: fade-in direto por cor (sem QGraphicsOpacityEffect) e controles habilitados
+            # Adiciona foto: fade-in direto por cor (sem QGraphicsOpacityEffect) e controles habilitados
             group = launcher._avatar_options_group
-            launcher.avatar_input.setText("fake_avatar.png")
-            launcher.btn_preview_avatar.setChecked(True)
-            launcher._on_avatar_preview_toggled(True)
+            launcher._import_avatar_files([str(img)])
             assert group._fade_anim is not None
             assert group.graphicsEffect() is None
             qtbot.wait_until(lambda: group._fade_anim is None, timeout=1000)
@@ -928,10 +1057,30 @@ class TestLauncherView:
             assert launcher.avatar_zoom_slider.isEnabled() is True
             assert launcher.avatar_pan_slider.isEnabled() is True
             assert launcher.avatar_pan_x_slider.isEnabled() is True
+            assert launcher.avatar_name_input.isEnabled() is True
+            assert launcher.check_avatar_mirror.isEnabled() is True
+            assert launcher.avatar_border_mode_combo.isEnabled() is True
+            assert launcher.btn_preview_avatar.isEnabled() is True
+            assert launcher.check_use_avatar.isEnabled() is True
 
-            # Desativa: fade-out direto por cor e permanecem visíveis, porém desabilitados
-            launcher.btn_preview_avatar.setChecked(False)
-            launcher._on_avatar_preview_toggled(False)
+            # Switcher de Modo Avatar já inicia ativo ao importar foto e sincroniza bidirecionalmente
+            assert launcher.check_use_avatar.isChecked() is True
+            assert launcher.btn_preview_avatar.isChecked() is True
+            launcher.check_use_avatar.setChecked(False)
+            assert launcher.btn_preview_avatar.isChecked() is False
+            assert launcher.config_manager.get("use_avatar") is False
+            assert launcher.status_pill.text() == "● SEM CÂMERA"
+            launcher.check_use_avatar.setChecked(True)
+            assert launcher.btn_preview_avatar.isChecked() is True
+            assert launcher.config_manager.get("use_avatar") is True
+
+            # Limpar nome e finalizar edição restaura o nome de fallback do arquivo
+            launcher.avatar_name_input.setText("")
+            launcher._on_avatar_name_editing_finished()
+            assert launcher.avatar_name_input.text() != ""
+
+            # Remove foto: fade-out direto por cor e controles permanecem visíveis, porém desabilitados
+            launcher._remove_selected_avatar()
             assert group._fade_anim is not None
             assert group.graphicsEffect() is None
             qtbot.wait_until(lambda: group._fade_anim is None, timeout=1000)
@@ -941,8 +1090,174 @@ class TestLauncherView:
             assert launcher.avatar_pan_slider.isEnabled() is False
             assert launcher.avatar_pan_x_slider.isEnabled() is False
 
-    def test_reset_framing_restores_zoom_y_and_x(self, qtbot):
+    def test_avatar_library_individual_configs_and_persistence(self, qtbot, tmp_path):
+        """Múltiplos avatares mantêm configurações individuais (nome, zoom, pan, espelho, borda) ao alternar e reiniciar."""
+        img1 = tmp_path / "avatar_work.png"
+        img2 = tmp_path / "avatar_stream.png"
+        for p, col in ((img1, QColor(50, 90, 200)), (img2, QColor(200, 80, 90))):
+            pix = QPixmap(120, 120)
+            pix.fill(col)
+            pix.save(str(p))
+
+        with (
+            patch(
+                "classes.views.launcher.DeviceManager.get_cameras_with_indices",
+                return_value=[],
+            ),
+            patch(
+                "classes.views.launcher.DeviceManager.get_microphones_with_indices",
+                return_value=[],
+            ),
+            patch("classes.views.launcher.HotkeyManager") as mock_hk_cls,
+            patch("classes.views.launcher.CameraWorker"),
+            patch("classes.views.launcher.AudioAnalyzer"),
+        ):
+            mock_hk_cls.return_value.signals = ShortcutSignals()
+            l1 = Launcher()
+            qtbot.add_widget(l1)
+
+            with patch(
+                "classes.views.launcher.QFileDialog.getOpenFileNames",
+                return_value=([str(img1), str(img2)], ""),
+            ):
+                l1.choose_avatars()
+
+            assert l1.avatar_gallery.tile_count() == 2
+            avatars = l1.all_configs["avatars"]
+            id1, id2 = avatars[0]["id"], avatars[1]["id"]
+
+            # Configura Avatar 2 (atualmente selecionado) com formato 9:16, tamanho 260, Sinalizador de Áudio e espelho
+            l1.avatar_name_input.setText("Stream Live")
+            l1.avatar_mode_combo.setCurrentText("9:16 (Vertical)")
+            l1.avatar_size_input.setText("260")
+            l1.avatar_zoom_slider.setValue(180)
+            l1.avatar_pan_slider.setValue(30)
+            l1.avatar_pan_x_slider.setValue(70)
+            l1.check_avatar_mirror.setChecked(True)
+            l1.avatar_border_mode_combo.setCurrentText("Sinalizador de Áudio")
+
+            # Alterna para Avatar 1 mesmo com preview desativado: ativa o preview automaticamente
+            l1.btn_preview_avatar.setChecked(False)
+            l1._on_avatar_selected(id1)
+            assert l1.btn_preview_avatar.isChecked() is True
+            l1.avatar_name_input.setText("Reunião")
+            l1.avatar_mode_combo.setCurrentText("16:9 (Widescreen)")
+            l1.avatar_size_input.setText("440")
+            l1.avatar_zoom_slider.setValue(240)
+            l1.avatar_pan_slider.setValue(40)
+            l1.avatar_pan_x_slider.setValue(60)
+            l1.check_avatar_mirror.setChecked(False)
+            l1.avatar_border_mode_combo.setCurrentText("Cor Sólida")
+            l1._on_avatar_swatch_selected("#f43f5e")
+
+            # Verifica que o preview usa formato, tamanho e cor exclusivos do Avatar 1
+            assert l1._get_effective_preview_mode() == "16:9 (Widescreen)"
+            assert l1._get_effective_preview_size() == 440
+            assert l1._get_effective_preview_border_color() == "#f43f5e"
+
+            # Mesmo clicando no avatar já selecionado quando preview estava desligado, reativa e atualiza o preview
+            l1.btn_preview_avatar.setChecked(False)
+            l1._on_avatar_selected(id1)
+            assert l1.btn_preview_avatar.isChecked() is True
+            assert l1.status_pill.text() == "● AVATAR"
+
+            # Na aba Câmera com Modo Avatar ativo, mudar o Formato em Dispositivo e Formato atualiza o preview e o avatar
+            l1.mode_combo.setCurrentText("4:3 (Retângulo)")
+            assert l1.avatar_mode_combo.currentText() == "4:3 (Retângulo)"
+            assert l1._get_effective_preview_mode() == "4:3 (Retângulo)"
+            # Restaura para 16:9 via textActivated mesmo se já estivesse em 4:3
+            l1.avatar_mode_combo.setCurrentText("16:9 (Widescreen)")
+            assert l1._get_effective_preview_mode() == "16:9 (Widescreen)"
+            l1._on_mode_activated("4:3 (Retângulo)")
+            assert l1.avatar_mode_combo.currentText() == "4:3 (Retângulo)"
+            assert l1._get_effective_preview_mode() == "4:3 (Retângulo)"
+            l1.avatar_mode_combo.setCurrentText("16:9 (Widescreen)")
+
+            # Alterna de volta para Avatar 2 pelo dropdown do painel de pré-visualização e confirma preservação
+            idx2 = l1.preview_avatar_combo.findData(id2)
+            assert idx2 != -1
+            assert l1.preview_avatar_combo.itemText(idx2) == "Stream Live"
+            l1.preview_avatar_combo.setCurrentIndex(idx2)
+            l1._on_preview_avatar_combo_activated(idx2)
+            assert l1.avatar_name_input.text() == "Stream Live"
+            assert l1.avatar_mode_combo.currentText() == "9:16 (Vertical)"
+            assert l1.avatar_size_input.text() == "260"
+            assert l1._get_effective_preview_mode() == "9:16 (Vertical)"
+            assert l1._get_effective_preview_size() == 260
+            assert l1.avatar_zoom_slider.value() == 180
+            assert l1.avatar_pan_slider.value() == 30
+            assert l1.avatar_pan_x_slider.value() == 70
+            assert l1.check_avatar_mirror.isChecked() is True
+            assert l1.avatar_border_mode_combo.currentText() == "Sinalizador de Áudio"
+            assert l1._get_effective_preview_border_mode() == "Sinalizador de Áudio"
+
+            # Switcher de sincronização ao vivo controla se seleção de avatar afeta widgets ativos
+            mock_active_pip = MagicMock()
+            l1.active_pips.append(mock_active_pip)
+
+            # Com sync ligado (padrão), selecionar avatar envia avatar_path ao widget ativo
+            assert l1.check_sync_avatar_live.isChecked() is True
+            l1._on_avatar_selected(id1)
+            assert "avatar_path" in mock_active_pip.apply_live_settings.call_args[0][0]
+            mock_active_pip.apply_live_settings.reset_mock()
+
+            # Com sync desligado, selecionar/editar avatar NÃO envia chaves de avatar ao widget ativo
+            l1.check_sync_avatar_live.setChecked(False)
+            l1._on_avatar_selected(id2)
+            sent_payload = mock_active_pip.apply_live_settings.call_args[0][0]
+            assert "avatar_path" not in sent_payload
+            assert "avatar_mode" not in sent_payload
+            assert "avatar_size" not in sent_payload
+            assert "use_avatar" not in sent_payload
+            l1.active_pips.clear()
+
+            l1.close()
+
+        # Recarrega do disco após reiniciar
+        ConfigManager._instance = None
+        with (
+            patch(
+                "classes.views.launcher.DeviceManager.get_cameras_with_indices",
+                return_value=[],
+            ),
+            patch(
+                "classes.views.launcher.DeviceManager.get_microphones_with_indices",
+                return_value=[],
+            ),
+            patch("classes.views.launcher.HotkeyManager") as mock_hk_cls,
+            patch("classes.views.launcher.CameraWorker"),
+            patch("classes.views.launcher.AudioAnalyzer"),
+        ):
+            mock_hk_cls.return_value.signals = ShortcutSignals()
+            l2 = Launcher()
+            qtbot.add_widget(l2)
+
+            assert l2.avatar_gallery.tile_count() == 2
+            assert l2._selected_avatar_id == id2
+            assert l2.check_sync_avatar_live.isChecked() is False
+            assert l2.avatar_name_input.text() == "Stream Live"
+            assert l2.avatar_mode_combo.currentText() == "9:16 (Vertical)"
+            assert l2.avatar_size_input.text() == "260"
+            assert l2.avatar_zoom_slider.value() == 180
+            assert l2.check_avatar_mirror.isChecked() is True
+            assert l2.avatar_border_mode_combo.currentText() == "Sinalizador de Áudio"
+
+            l2._on_avatar_selected(id1)
+            assert l2.avatar_name_input.text() == "Reunião"
+            assert l2.avatar_mode_combo.currentText() == "16:9 (Widescreen)"
+            assert l2.avatar_size_input.text() == "440"
+            assert l2.avatar_zoom_slider.value() == 240
+            assert l2.check_avatar_mirror.isChecked() is False
+            assert l2.avatar_border_mode_combo.currentText() == "Cor Sólida"
+            assert l2.avatar_color_input.text() == "#f43f5e"
+
+    def test_reset_framing_restores_zoom_y_and_x(self, qtbot, tmp_path):
         """Botão Redefinir no card Enquadramento restaura Zoom=100 (1.0x), Y=50 e X=50 e persiste."""
+        av_file = tmp_path / "reset_av.png"
+        av_pix = QPixmap(120, 120)
+        av_pix.fill(QColor(80, 120, 200))
+        av_pix.save(str(av_file))
+
         with (
             patch(
                 "classes.views.launcher.DeviceManager.get_cameras_with_indices",
@@ -996,8 +1311,8 @@ class TestLauncherView:
             assert launcher.pan_slider.value() == 50
             assert launcher.pan_x_slider.value() == 50
 
-            # Também valida o botão Redefinir Enquadramento no Modo Avatar (retorno animado)
-            launcher.avatar_input.setText("fake_avatar.png")
+            # Também valida o botão Redefinir Enquadramento na seção Avatares (retorno animado + espelho)
+            launcher._import_avatar_files([str(av_file)])
             launcher.btn_preview_avatar.setChecked(True)
             launcher._update_avatar_controls_visibility(animate=False)
             assert launcher.btn_reset_avatar_framing.isEnabled() is True
@@ -1005,6 +1320,7 @@ class TestLauncherView:
             launcher.avatar_zoom_slider.setValue(260)
             launcher.avatar_pan_slider.setValue(20)
             launcher.avatar_pan_x_slider.setValue(80)
+            launcher.check_avatar_mirror.setChecked(True)
             launcher.btn_reset_avatar_framing.click()
             assert launcher._avatar_framing_reset_anim is not None
 
@@ -1014,12 +1330,14 @@ class TestLauncherView:
             assert launcher.avatar_zoom_slider.value() == 100
             assert launcher.avatar_pan_slider.value() == 50
             assert launcher.avatar_pan_x_slider.value() == 50
+            assert launcher.check_avatar_mirror.isChecked() is False
             assert launcher.avatar_zoom_label.text() == "1.0x"
             assert launcher.avatar_pan_label.text() == "Centro"
             assert launcher.avatar_pan_x_label.text() == "Centro"
             assert launcher.config_manager.get("avatar_zoom") == 100
             assert launcher.config_manager.get("avatar_pan_y") == 50
             assert launcher.config_manager.get("avatar_pan_x") == 50
+            assert launcher.config_manager.get("avatar_mirror") is False
 
     def test_preview_resize_controls_scale_preview_and_clamp_to_stage(self, qtbot):
         """Aumentar/diminuir na pré-visualização altera o tamanho visual real e limita ao espaço disponível do palco."""
@@ -1131,11 +1449,11 @@ class TestLauncherView:
 
             # Escolha de avatar e cor via diálogos mockados
             with patch(
-                "classes.views.launcher.QFileDialog.getOpenFileName",
-                return_value=(str(avatar_src), ""),
+                "classes.views.launcher.QFileDialog.getOpenFileNames",
+                return_value=([str(avatar_src)], ""),
             ):
                 launcher.choose_avatar()
-                assert launcher.avatar_input.text().endswith("src_avatar.png")
+                assert launcher._current_avatar_path().endswith("src_avatar.png")
             launcher._preview_toggle_avatar()
 
             with patch(
@@ -1144,6 +1462,8 @@ class TestLauncherView:
             ):
                 launcher.choose_color()
                 assert launcher.color_input.text() == "#ff5500"
+                launcher.choose_avatar_color()
+                assert launcher.avatar_color_input.text() == "#ff5500"
 
             # Refresh de dispositivos, filtros e diálogo de atalhos
             launcher.refresh_devices()
@@ -1185,6 +1505,18 @@ class TestLauncherView:
             launcher.check_hide_on_start.setChecked(False)
             launcher.start_pip()
             assert mock_pip in launcher.active_pips
+            assert launcher.btn_close_pips.isVisible() is True
+
+            # Simula travamento Click-Through: exibe botão de destravar no Launcher e permite destravar
+            mock_pip.click_through = True
+            launcher.on_pip_click_through_changed(mock_pip)
+            assert launcher.btn_unlock_click_through.isVisible() is True
+            launcher.unlock_all_click_through()
+            mock_pip.toggle_click_through.assert_called_once()
+            mock_pip.toggle_click_through.reset_mock()
+            mock_pip.click_through = False
+            launcher._sync_active_pips_ui()
+            assert launcher.btn_unlock_click_through.isHidden() is True
 
             # Ações rápidas do Tray
             launcher._tray_toggle_visibility()
@@ -1196,14 +1528,21 @@ class TestLauncherView:
             mock_pip.toggle_mic.assert_called_once()
             mock_pip.toggle_click_through.assert_called_once()
 
-            # Remoção de PiP e reset completo (mockando QMessageBox)
+            # Remoção individual via remove_pip_from_list (sincroniza preview com próxima câmera)
             launcher.remove_pip_from_list(mock_pip)
             assert mock_pip not in launcher.active_pips
 
+            # Re-adiciona e valida close_all_pips pelo Launcher
+            launcher.active_pips.append(mock_pip)
+            launcher._sync_active_pips_ui()
+            assert launcher.btn_close_pips.isVisible() is True
+            launcher.close_all_pips()
+            mock_pip.close.assert_called_once()
+            assert launcher.active_pips == []
+            assert launcher.btn_close_pips.isHidden() is True
+
             with (
-                patch(
-                    "classes.views.launcher.BASE_DIR", str(tmp_path / "reset_base")
-                ),
+                patch("classes.views.launcher.BASE_DIR", str(tmp_path / "reset_base")),
                 patch(
                     "classes.views.launcher.QMessageBox.question",
                     return_value=16384,  # QMessageBox.StandardButton.Yes

@@ -353,3 +353,24 @@ class TestProcessAvatar:
         assert isinstance(result, QImage)
         assert result.width() == 200
         assert result.height() == 200
+
+    def test_mirror_avatar_flips_horizontally(self):
+        """Quando mirror=True, pixels brancos à esquerda do avatar passam para a direita."""
+        img = QImage(100, 100, QImage.Format.Format_RGB32)
+        img.fill(QColor(0, 0, 0))
+        for y in range(100):
+            for x in range(20):
+                img.setPixelColor(x, y, QColor(255, 255, 255))
+        pixmap = QPixmap.fromImage(img)
+
+        normal = VideoProcessor.process_avatar(
+            pixmap, 100, 50, 50, 100, 100, mirror=False
+        )
+        mirrored = VideoProcessor.process_avatar(
+            pixmap, 100, 50, 50, 100, 100, mirror=True
+        )
+        assert normal is not None and mirrored is not None
+        assert normal.pixelColor(5, 50).red() == 255
+        assert normal.pixelColor(95, 50).red() == 0
+        assert mirrored.pixelColor(95, 50).red() == 255
+        assert mirrored.pixelColor(5, 50).red() == 0

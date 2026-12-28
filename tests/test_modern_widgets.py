@@ -184,10 +184,31 @@ class TestModernWidgets:
 
         combo.enterEvent(None)
         combo.grab()
+
+        # 1. Fade-in ao abrir e fade-out ao selecionar item (hidePopup)
         combo.showPopup()
-        qtbot.wait(20)
+        popup = combo._get_popup_container()
+        assert popup is not None
+        assert popup.isVisible() is True
+        assert combo._popup_anim is not None
+        qtbot.wait_until(lambda: popup.windowOpacity() >= 0.99, timeout=1000)
+
         combo.hidePopup()
-        qtbot.wait(150)
+        assert combo._hiding_popup is True
+        assert combo._popup_anim is not None
+        qtbot.wait_until(lambda: not popup.isVisible(), timeout=1000)
+        assert combo._hiding_popup is False
+        assert popup.windowOpacity() == 1.0
+
+        # 2. Fade-out também quando fechado por clique externo / Esc (QEvent.Close)
+        combo.showPopup()
+        qtbot.wait_until(lambda: popup.windowOpacity() >= 0.99, timeout=1000)
+        popup.close()
+        assert combo._hiding_popup is True
+        assert popup.isVisible() is True
+        qtbot.wait_until(lambda: not popup.isVisible(), timeout=1000)
+        assert combo._hiding_popup is False
+
         combo.leaveEvent(None)
         combo.grab()
 

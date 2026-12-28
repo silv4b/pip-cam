@@ -166,6 +166,26 @@ class TestHotkeyDialog:
         assert editor.hotkey() == "f9"
         assert editor.text() == "F9"
 
+    def test_recorder_ignores_win_vk_table_on_non_windows(self, qtbot):
+        """Fora do Windows (macOS/Linux), usa Qt.Key em vez da tabela de VK do Windows."""
+        dialog = HotkeyDialog(DEFAULT_HOTKEYS)
+        qtbot.add_widget(dialog)
+        editor = dialog.editors["toggle_avatar"]
+
+        # No macOS, Space tem nativeVirtualKey 0x31 (que no Windows seria '1')
+        ev_space = QKeyEvent(
+            QEvent.Type.KeyPress,
+            int(Qt.Key.Key_Space),
+            Qt.KeyboardModifier.AltModifier,
+            0,
+            0x31,
+            0,
+        )
+        with patch("classes.ui.hotkey_dialog.IS_WINDOWS", False):
+            editor.keyPressEvent(ev_space)
+
+        assert editor.hotkey() == "alt+space"
+
     def test_win32_falls_back_to_keyboard_when_all_registrations_fail(self, qtbot):
         """Se RegisterHotKey falhar para todos os atalhos, faz fallback automático para keyboard."""
         mock_user32 = MagicMock()

@@ -47,3 +47,14 @@ class TestSystemTrayIcon:
         tray.restore_requested.connect(lambda: received.append(True))
         tray.activated.emit(QSystemTrayIcon.ActivationReason.DoubleClick)
         assert received == []
+
+    def test_click_through_state_and_close_widgets_signal(self, qtbot):
+        """Valida atualização do rótulo de travar/destravar e sinal de fechar câmeras."""
+        tray = SystemTrayIcon("assets/pipcam_icon.ico")
+        tray.set_click_through_state(True, "Alt+L")
+        assert tray.toggle_click_through_action.text() == "Destravar Posição (Alt+L)"
+        tray.set_click_through_state(False, "Alt+L")
+        assert tray.toggle_click_through_action.text() == "Travar Posição (Alt+L)"
+
+        with qtbot.wait_signal(tray.close_widgets_requested):
+            tray.close_widgets_action.trigger()
