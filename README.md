@@ -25,13 +25,17 @@ O aplicativo opera em dois modos:
 
 ## Screenshots
 
-| Configuração Launcher             | Widget Flutuante                      |
-|:---------------------------------:|:-------------------------------------:|
-| ![launcher](assets/pipcamwin.png) | ![widget](assets/pipcamwinavatar.png) |
+<p align="center">
+  <img src="assets/screenshots/camera-sidebar-expandida.png" alt="Câmera e Enquadramento (Studio Dark)" width="820">
+</p>
 
-| Modo Multi-Câmera                           |
-|:-------------------------------------------:|
-| ![multi-cam](assets/pipcammodemulticam.png) |
+| Aparência e Avatar | Sidebar Recolhida |
+|:------------------:|:-----------------:|
+| ![Aparência e Avatar](assets/screenshots/aparencia-avatar.png) | ![Sidebar Recolhida](assets/screenshots/camera-sidebar-recolhida.png) |
+
+| Microfone e Sinalizador | Comportamento do Widget |
+|:-----------------------:|:-----------------------:|
+| ![Microfone e Sinalizador](assets/screenshots/audio-microfone.png) | ![Comportamento do Widget](assets/screenshots/sistema-comportamento.png) |
 
 ## Funcionalidades
 
@@ -187,19 +191,19 @@ ruff>=0.16.6             # Linter e formatador de código
 
 Os atalhos padrão abaixo podem ser **personalizados ou desativados** diretamente na interface (*Atalhos Globais* na barra lateral) e funcionam em todo o sistema, mesmo quando o aplicativo não está em foco.
 
-| Atalho    | Ação                                                                |
-|:--------- | ------------------------------------------------------------------- |
-| `Alt + S` | Alternar visibilidade do widget (fade in/out)                       |
-| `Alt + C` | Navegar pelas câmeras disponíveis                                   |
-| `Alt + M` | Alternar mute do microfone                                          |
-| `Alt + A` | Alternar modo avatar (câmera ↔ foto de perfil com cross-fade)       |
+| Atalho    | Ação                                                                 |
+|:--------- | -------------------------------------------------------------------- |
+| `Alt + S` | Alternar visibilidade do widget (fade in/out)                        |
+| `Alt + C` | Navegar pelas câmeras disponíveis                                    |
+| `Alt + M` | Alternar mute do microfone                                           |
+| `Alt + A` | Alternar modo avatar (câmera ↔ foto de perfil com cross-fade)        |
 | `Alt + F` | Navegar pelas formas geométricas (Círculo → 1:1 → 4:3 → 16:9 → 9:16) |
-| `Alt + D` | Alternar modo da borda (Cor Sólida ↔ Reativo ao Áudio)              |
-| `Alt + B` | Exibir/Ocultar borda                                                |
-| `Alt + T` | Alternar modo Click-Through (cliques atravessam o widget)           |
-| `Alt + +` | Aumentar tamanho do widget (+20px)                                  |
-| `Alt + -` | Diminuir tamanho do widget (-20px)                                  |
-| `Esc`     | Fechar widget e retornar ao launcher                                |
+| `Alt + D` | Alternar modo da borda (Cor Sólida ↔ Reativo ao Áudio)               |
+| `Alt + B` | Exibir/Ocultar borda                                                 |
+| `Alt + T` | Alternar modo Click-Through (cliques atravessam o widget)            |
+| `Alt + +` | Aumentar tamanho do widget (+20px)                                   |
+| `Alt + -` | Diminuir tamanho do widget (-20px)                                   |
+| `Esc`     | Fechar widget e retornar ao launcher                                 |
 
 ## Instalação
 
@@ -356,4 +360,4 @@ Este projeto está sob a Licença MIT. Veja o arquivo [LICENSE](LICENSE) para de
 
 ## Aviso
 
-O último release do GitHub [v1.3.2.1](https://github.com/silv4b/pip-cam/releases/tag/v1.3.2.1) pode estar atrás do código fonte. O projeto está em desenvolvimento ativo, e funcionalidades ou correções de bugs presentes no branch principal podem não estar refletidas no release publicado. Para a versão mais atualizada, compile a partir do código fonte seguindo as instruções acima.
+O último release do GitHub [v2.0.0](https://github.com/silv4b/pip-cam/releases/tag/v2.0.0) pode estar atrás do código fonte. O projeto está em desenvolvimento ativo, e funcionalidades ou correções de bugs presentes no branch principal podem não estar refletidas no release publicado. Para a versão mais atualizada, compile a partir do código fonte seguindo as instruções acima.
