@@ -4,15 +4,15 @@
 
 ![License](https://img.shields.io/github/license/silv4b/pip-cam)
 ![Release](https://img.shields.io/github/v/release/silv4b/pip-cam)
-![Tests](https://img.shields.io/badge/tests-125%20passing-brightgreen)
-![Coverage](https://img.shields.io/badge/coverage-93%25-brightgreen)
+![Tests](https://img.shields.io/badge/tests-233%20passing-brightgreen)
+![Coverage](https://img.shields.io/badge/coverage-91%25-brightgreen)
 ![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat&logo=windows&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=flat&logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat&logo=python&logoColor=white)
 ![PyQt6](https://img.shields.io/badge/PyQt6-41BEF5?style=flat&logo=qt&logoColor=white)
 
 <p align="center"><img src="assets/pipcam_icon.png" width="70"></p>
 
-PiP Cam é um widget de câmera flutuante inteligente desenvolvido com **Python 3.12+** e **PyQt6**. Provides a highly customizable, always-on-top webcam overlay designed for content creators, streamers, and presenters who need a persistent picture-in-picture feed during screen sharing or live broadcasts.
+PiP Cam é um widget de câmera flutuante inteligente desenvolvido com **Python 3.10+** e **PyQt6**. Provides a highly customizable, always-on-top webcam overlay designed for content creators, streamers, and presenters who need a persistent picture-in-picture feed during screen sharing or live broadcasts.
 
 ## Visão Geral
 
@@ -40,6 +40,25 @@ O aplicativo opera em dois modos:
 - **Círculo**: Máscara circular com borda com anti-aliasing
 - **Quadrado (1:1)**: Retângulo com cantos arredondados em proporção 1:1
 - **Retângulo (4:3)**: Proporção clássica 4:3 com cantos arredondados
+- **Widescreen (16:9)**: Proporção panorâmica 16:9 com cantos arredondados
+- **Vertical (9:16)**: Proporção vertical 9:16 ideal para shorts/reels
+
+### Interface Studio Dark e Pré-visualização Viva
+
+- Design escuro moderno com barra lateral recolhível, ícones vetoriais SVG, switches animados, sliders com hover fluido e rolagem inercial suave
+- Pré-visualização interativa em escala real (limitada ao espaço disponível do palco) com barra de controles flutuante responsiva (2 linhas ou grade compacta 3×3 em tamanhos menores)
+- Redefinição animada do enquadramento (Zoom, Alinhamento Y e X retornando suavemente ao padrão)
+- Cross-fade 100% opaco ao alternar entre Câmera e Avatar e fade-in/fade-out ao iniciar e encerrar o widget
+- Opção configurável para ocultar ou manter o Launcher aberto ao iniciar o widget em modo câmera única
+
+### Performance e Usabilidade
+
+- Captura de vídeo assíncrona em thread dedicada (`CameraWorker`) com descarte de frames sob pressão, reconexão automática e retomada instantânea Avatar → Câmera
+- Análise de áudio compartilhada (`SharedAudioManager`) com VU meter animado em 60 FPS e marcador de Noise Gate
+- Encaixe magnético nas bordas do monitor (compatível com múltiplos monitores e coordenadas negativas)
+- Modo **Click-Through** (`Alt + T`) para deixar cliques passarem através do widget
+- Atalhos globais customizáveis via diálogo próprio usando `RegisterHotKey` nativo do Windows (com fallback automático em outras plataformas)
+- Logs rotativos salvos em `%APPDATA%/PiP_Cam/logs/pipcam.log`
 
 ### Suporte Multi-Câmera
 
@@ -72,6 +91,7 @@ O aplicativo opera em dois modos:
   - Visibilidade da borda
   - Modo Slim (Toolbar oculta)
   - Modo Multi-Câmeras
+  - Minimizar para a bandeja (System Tray)
 
 ### Filtragem de Dispositivos
 
@@ -82,6 +102,17 @@ O aplicativo opera em dois modos:
 
 - Oculta controles da barra flutuante
 - Opera o widget exclusivamente via atalhos globais
+
+### System Tray (Bandeja do Sistema)
+
+- Minimiza o Launcher para a bandeja ao iniciar a câmera ou fechar a janela com widgets ativos
+- Menu de contexto com ações "Abrir Setup" e "Sair"
+- Clique simples no ícone restaura a janela de configuração
+- Opção "Minimizar para a bandeja" ativada por padrão
+
+### Indicador de Áudio Reativo
+
+- Círculo indicador ao lado do dropdown de microfone que acende em verde quando há captação de áudio, facilitando o ajuste da sensibilidade
 
 ## Arquitetura
 
@@ -94,20 +125,27 @@ pip-cam/
 ├── inno-setup-action.iss        # Script para gerar instalador Windows
 ├── classes/
 │   ├── core/                    # Camada de lógica de negócio
-│   │   ├── config_manager.py    # Singleton de configuração com I/O debounced
-│   │   ├── device_manager.py    # Enumeração de câmera/microfone
-│   │   ├── video_processor.py   # Processamento de frames e geração de máscaras
-│   │   ├── audio_analyzer.py    # Análise de RMS de áudio em tempo real
-│   │   └── hotkey_manager.py    # Atalhos de teclado globais
+│   │   ├── camera_worker.py     # Captura assíncrona de vídeo em QThread
+│   │   ├── config_manager.py    # Singleton de configuração com I/O atômico e debounced
+│   │   ├── device_manager.py    # Enumeração de câmera/microfone em passada única
+│   │   ├── video_processor.py   # Processamento de frames, máscaras e cross-fade
+│   │   ├── audio_analyzer.py    # Análise de RMS em tempo real e pool compartilhado
+│   │   └── hotkey_manager.py    # Atalhos globais (Win32 RegisterHotKey + fallback)
 │   ├── views/                   # Widgets principais de UI
-│   │   ├── launcher.py          # Janela de configuração
+│   │   ├── launcher.py          # Janela de configuração (Studio Dark + preview vivo)
 │   │   └── pip_widget.py        # Widget de câmera flutuante
 │   ├── ui/                      # Componentes reutilizáveis de UI
-│   │   ├── floating_toolbar.py  # Botões de controle do overlay
-│   │   └── filter_dialogs.py    # Diálogos de filtragem de dispositivos
+│   │   ├── theme.py             # Tokens semânticos, QSS global e Dark Titlebar Win10/11
+│   │   ├── icons.py             # Biblioteca de ícones vetoriais SVG HiDPI
+│   │   ├── modern_widgets.py    # Sliders, switches, VU meter, combos e preview vivo
+│   │   ├── floating_toolbar.py  # Botões responsivos de controle do overlay
+│   │   ├── hotkey_dialog.py     # Gravador e editor de atalhos globais
+│   │   ├── filter_dialogs.py    # Diálogos de filtragem de dispositivos
+│   │   └── system_tray.py       # Ícone e menu da bandeja do sistema
 │   └── shortcut_signals.py      # Definições de sinais PyQt
 ├── utils/
-│   └── functions.py             # Leitura/escrita de config, caminhos de recursos, migrações
+│   ├── functions.py             # Config atômica, caminhos de recursos, multi-monitor
+│   └── logger.py                # Logging rotativo em arquivo
 ├── tests/                       # Suíte de testes automatizados
 ├── assets/                      # Ícones e imagens
 └── docs/                        # Documentação adicional
@@ -118,17 +156,17 @@ Para detalhes de cada categoria de teste, consulte [docs/sobre-os-testes.md](doc
 ## Requisitos
 
 - **Sistema Operacional**: Windows 10/11 (alvo principal), Linux/macOS
-- **Python**: 3.12+ (testado em 3.12 e 3.14)
+- **Python**: 3.10+ (conforme `requires-python` no `pyproject.toml`)
 - **Dependências**: Ver `pyproject.toml`
 
 ### Dependências Python
 
 ```text
-keyboard>=0.13.5         # Hooks globais de teclado
+keyboard>=0.13.5         # Fallback de hooks globais de teclado (Linux/macOS)
 numpy>=2.2.6             # Operações numéricas para processamento de áudio
 opencv-python>=4.13.0.92 # Captura de vídeo e manipulação de frames
 pygrabber>=0.2           # Enumeração de dispositivos DirectShow (Windows)
-pyqt6>=6.11.0            # Bindings Qt6 para GUI
+pyqt6>=6.11.0            # Bindings Qt6 para GUI e renderização SVG
 sounddevice>=0.5.5       # Stream de entrada de áudio
 ```
 
@@ -140,25 +178,28 @@ pytest-qt>=4.5.0         # Integração de testes com PyQt6
 pytest-cov>=7.1.0        # Relatório de cobertura de testes
 pytest-mock>=3.15.1      # Mocks para testes
 coverage>=7.13.5         # Ferramenta de cobertura independente
-poe>=0.30.0              # Task runner (poethepoet)
+poethepoet>=0.44.0       # Task runner (poethepoet)
+pyinstaller>=6.19.0      # Geração de executáveis Windows
+ruff>=0.16.6             # Linter e formatador de código
 ```
 
 ## Atalhos Globais
 
-Todos os atalhos usam o modificador `Alt` e funcionam em todo o sistema, mesmo quando o aplicativo não está em foco.
+Os atalhos padrão abaixo podem ser **personalizados ou desativados** diretamente na interface (*Atalhos Globais* na barra lateral) e funcionam em todo o sistema, mesmo quando o aplicativo não está em foco.
 
-| Atalho    | Ação                                                   |
-|:--------- | ------------------------------------------------------ |
-| `Alt + S` | Alternar visibilidade do widget (fade in/out)          |
-| `Alt + C` | Navegar pelas câmeras disponíveis                      |
-| `Alt + M` | Alternar mute do microfone                             |
-| `Alt + A` | Alternar modo avatar (câmera ↔ foto de perfil)         |
-| `Alt + F` | Navegar pelas formas geométricas (Círculo → 1:1 → 4:3) |
-| `Alt + D` | Alternar modo da borda (Cor Sólida ↔ Reativo ao Áudio) |
-| `Alt + B` | Exibir/Ocultar borda                                   |
-| `Alt + +` | Aumentar tamanho do widget (+20px)                     |
-| `Alt + -` | Diminuir tamanho do widget (-20px)                     |
-| `Esc`     | Fechar widget e retornar ao launcher                   |
+| Atalho    | Ação                                                                |
+|:--------- | ------------------------------------------------------------------- |
+| `Alt + S` | Alternar visibilidade do widget (fade in/out)                       |
+| `Alt + C` | Navegar pelas câmeras disponíveis                                   |
+| `Alt + M` | Alternar mute do microfone                                          |
+| `Alt + A` | Alternar modo avatar (câmera ↔ foto de perfil com cross-fade)       |
+| `Alt + F` | Navegar pelas formas geométricas (Círculo → 1:1 → 4:3 → 16:9 → 9:16) |
+| `Alt + D` | Alternar modo da borda (Cor Sólida ↔ Reativo ao Áudio)              |
+| `Alt + B` | Exibir/Ocultar borda                                                |
+| `Alt + T` | Alternar modo Click-Through (cliques atravessam o widget)           |
+| `Alt + +` | Aumentar tamanho do widget (+20px)                                  |
+| `Alt + -` | Diminuir tamanho do widget (-20px)                                  |
+| `Esc`     | Fechar widget e retornar ao launcher                                |
 
 ## Instalação
 
@@ -228,8 +269,10 @@ sudo udevadm trigger
 ### Build de Desenvolvimento
 
 ```bash
-uv build
+uv run poe build
 ```
+
+> Para gerar a versão portátil (`dist/PipCamPortable.exe`), use `uv run poe build-portable`.
 
 Isso executa o PyInstaller com as seguintes opções:
 
@@ -262,12 +305,14 @@ As configurações do projeto são salvas em:  `%APPDATA%/PiP_Cam/` no Windows.
     "avatar_path": "",
     "multi_cam_mode": false,
     "hide_toolbar": false,
+    "minimize_to_tray": true,
     "show_border": true,
     "starts_muted": false,
     "ignored_cameras": [],
     "ignored_mics": [],
-    "mic_device": 0,
+    "mic_device": -1,
     "audio_sensitivity": 2.0,
+    "audio_threshold": 0.01,
     "USB Camera_Círculo": {
         "size": 300,
         "zoom": 100,
@@ -291,8 +336,8 @@ O aplicativo migra automaticamente arquivos de configuração legados de:
 1. **Inicie o aplicativo**: Execute `main.py` ou `pipcamwin.exe`
 2. **Configure no Launcher**:
    - Selecione uma câmera no dropdown
-   - Escolha o formato geométrico (Círculo, Quadrado, Retângulo)
-   - Ajuste a largura inicial (100-2000px)
+   - Escolha o formato geométrico (Círculo, 1:1, 4:3, 16:9 ou 9:16)
+   - Ajuste a largura inicial (120-2000px)
    - Defina o nível de zoom (1.0x-5.0x)
    - Configure o alinhamento Pan (eixos X e Y)
    - Escolha o comportamento da borda (Cor Sólida ou Reativo ao Áudio)
@@ -311,4 +356,4 @@ Este projeto está sob a Licença MIT. Veja o arquivo [LICENSE](LICENSE) para de
 
 ## Aviso
 
-O último release do GitHub [v1.3.0](https://github.com/silv4b/pip-cam/releases/tag/v1.3.0) pode estar atrás do código fonte. O projeto está em desenvolvimento ativo, e funcionalidades ou correções de bugs presentes no branch principal podem não estar refletidas no release publicado. Para a versão mais atualizada, compile a partir do código fonte seguindo as instruções acima.
+O último release do GitHub [v1.3.2.1](https://github.com/silv4b/pip-cam/releases/tag/v1.3.2.1) pode estar atrás do código fonte. O projeto está em desenvolvimento ativo, e funcionalidades ou correções de bugs presentes no branch principal podem não estar refletidas no release publicado. Para a versão mais atualizada, compile a partir do código fonte seguindo as instruções acima.
