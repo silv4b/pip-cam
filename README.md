@@ -60,7 +60,7 @@ O aplicativo opera em dois modos:
 - Captura de vídeo assíncrona em thread dedicada (`CameraWorker`) com descarte de frames sob pressão, reconexão automática e retomada instantânea Avatar → Câmera
 - Análise de áudio compartilhada (`SharedAudioManager`) com VU meter animado em 60 FPS e marcador de Noise Gate
 - Encaixe magnético nas bordas do monitor (compatível com múltiplos monitores e coordenadas negativas)
-- Modo **Click-Through** (`Alt + T`) para deixar cliques passarem através do widget
+- Modo **Click-Through** (`Alt + L`) para deixar cliques passarem através do widget
 - Atalhos globais customizáveis via diálogo próprio usando `RegisterHotKey` nativo do Windows (com fallback automático em outras plataformas)
 - Logs rotativos salvos em `%APPDATA%/PiP_Cam/logs/pipcam.log`
 
@@ -200,7 +200,7 @@ Os atalhos padrão abaixo podem ser **personalizados ou desativados** diretament
 | `Alt + F` | Navegar pelas formas geométricas (Círculo → 1:1 → 4:3 → 16:9 → 9:16) |
 | `Alt + D` | Alternar modo da borda (Cor Sólida ↔ Reativo ao Áudio)               |
 | `Alt + B` | Exibir/Ocultar borda                                                 |
-| `Alt + T` | Alternar modo Click-Through (cliques atravessam o widget)            |
+| `Alt + L` | Alternar modo Click-Through (cliques atravessam o widget)            |
 | `Alt + +` | Aumentar tamanho do widget (+20px)                                   |
 | `Alt + -` | Diminuir tamanho do widget (-20px)                                   |
 | `Esc`     | Fechar widget e retornar ao launcher                                 |
