@@ -150,3 +150,103 @@ class TestFloatingToolbar:
         for _ in range(10):
             toolbar.btn_close.click()
         assert received_count == 10
+
+    def test_preview_toolbar_shows_all_nine_buttons_centered_symmetrically(self, qtbot):
+        """No preview, todos os 9 botões (incluindo btn_close) ficam visíveis e centralizados simetricamente."""
+        from classes.ui.modern_widgets import LivePreviewWidget
+
+        preview = LivePreviewWidget(290, 240)
+        qtbot.add_widget(preview)
+        preview.show()
+
+        assert preview.toolbar.btn_close.isHidden() is False
+
+        for size in ((200, 200), (260, 240)):
+            preview._content_w, preview._content_h = size
+            preview._reposition_toolbar()
+            preview.toolbar.show()
+            qtbot.wait(10)
+
+            row1 = [
+                preview.toolbar.btn_minus,
+                preview.toolbar.btn_plus,
+                preview.toolbar.btn_format,
+                preview.toolbar.btn_border_vis,
+                preview.toolbar.btn_close,
+            ]
+            row2 = [
+                preview.toolbar.btn_mic,
+                preview.toolbar.btn_avatar,
+                preview.toolbar.btn_border_mode,
+                preview.toolbar.btn_cam,
+            ]
+            r1_center = (row1[0].geometry().left() + row1[-1].geometry().right()) / 2
+            r2_center = (row2[0].geometry().left() + row2[-1].geometry().right()) / 2
+            assert abs(r1_center - r2_center) <= 1.0
+
+    def test_compact_120px_widget_uses_three_rows_fitting_inside_circle(self, qtbot):
+        """Em 120x120, os 9 botões do widget se organizam em 3 linhas (3/3/3) cabendo com folga dentro de 120px."""
+        toolbar = FloatingToolbar()
+        qtbot.add_widget(toolbar)
+
+        cw, ch = toolbar.adapt_to_size(120, 120)
+        assert toolbar._row3_widget.isHidden() is False
+        assert toolbar.row1.count() == 3
+        assert toolbar.row2.count() == 3
+        assert toolbar.row3.count() == 3
+        assert cw < 100 and ch < 100
+
+        # Ao voltar para >= 200px no círculo, retorna automaticamente para 2 linhas (5/4)
+        cw2, ch2 = toolbar.adapt_to_size(220, 220, mode="Círculo")
+        assert toolbar._row3_widget.isHidden() is True
+        assert toolbar.row1.count() == 5
+        assert toolbar.row2.count() == 4
+        assert cw2 > cw and ch2 < cw2
+
+    def test_rectangular_modes_only_compact_below_170_width(self, qtbot):
+        """Em formatos retangulares (4:3, 16:9, 1:1, 9:16), modo compacto 3 linhas só ativa quando largura < 170."""
+        toolbar = FloatingToolbar()
+        qtbot.add_widget(toolbar)
+
+        # Largura < 170 -> compacto 3 linhas
+        toolbar.adapt_to_size(160, 120, mode="4:3 (Retângulo)")
+        assert toolbar._row3_widget.isHidden() is False
+        assert toolbar.row3.count() == 3
+
+        # Largura >= 170 (mesmo com altura < 170) -> 2 linhas
+        toolbar.adapt_to_size(170, 127, mode="4:3 (Retângulo)")
+        assert toolbar._row3_widget.isHidden() is True
+        assert toolbar.row1.count() == 5
+        assert toolbar.row2.count() == 4
+
+        toolbar.adapt_to_size(214, 120, mode="16:9 (Widescreen)")
+        assert toolbar._row3_widget.isHidden() is True
+        assert toolbar.row1.count() == 5
+        assert toolbar.row2.count() == 4
+
+        # 9:16 com largura 120 (< 170) -> compacto 3 linhas
+        toolbar.adapt_to_size(120, 214, mode="9:16 (Vertical)")
+        assert toolbar._row3_widget.isHidden() is False
+        assert toolbar.row3.count() == 3
+
+    def test_all_buttons_keep_circular_radius_when_adapted_to_200px_and_120px(
+        self, qtbot
+    ):
+        """Todos os 9 botões (inclusive os com estado) atualizam border-radius para metade do tamanho em 200x200 e 120x120."""
+        toolbar = FloatingToolbar()
+        qtbot.add_widget(toolbar)
+        toolbar.update_states(
+            is_mic_muted=True,
+            use_avatar=True,
+            is_audio_mode=True,
+            show_border=False,
+        )
+
+        for (w, h), expected_radius in (
+            ((200, 200), "border-radius: 13px;"),
+            ((120, 120), "border-radius: 10px;"),
+            ((300, 300), "border-radius: 16px;"),
+        ):
+            toolbar.adapt_to_size(w, h)
+            for btn, _ in toolbar._all_buttons:
+                assert expected_radius in btn.styleSheet()

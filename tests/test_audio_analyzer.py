@@ -12,7 +12,7 @@ class TestAudioAnalyzer:
         assert analyzer.device_index == 0
         assert analyzer.current_level == 0.0
         assert analyzer.sensitivity == 1.0
-        assert analyzer.rms_history == []
+        assert list(analyzer.rms_history) == []
         assert analyzer.stream is None
 
     def test_init_with_invalid_device(self, qtbot):
@@ -49,13 +49,15 @@ class TestAudioAnalyzer:
 
             MockStream.assert_called_once_with(
                 device=0,
+                channels=1,
                 dtype="float32",
+                blocksize=2048,
                 callback=MockStream.call_args[1]["callback"],
             )
             mock_stream.start.assert_called_once()
 
-    def test_start_does_not_create_stream_on_error(self, qtbot, capsys):
-        """Verifica que uma exceção ao criar o stream é tratada gracefulmente, com mensagem de erro no stdout."""
+    def test_start_does_not_create_stream_on_error(self, qtbot, caplog):
+        """Verifica que uma exceção ao criar o stream é tratada gracefulmente, registrando log de aviso."""
         with patch(
             "classes.core.audio_analyzer.sd.InputStream",
             side_effect=Exception("Audio error"),
@@ -64,8 +66,7 @@ class TestAudioAnalyzer:
             analyzer.start()
 
             assert analyzer.stream is None
-            captured = capsys.readouterr()
-            assert "Erro ao iniciar AudioAnalyzer" in captured.out
+            assert "Erro ao iniciar AudioAnalyzer" in caplog.text
 
     def test_stop_closes_stream(self, qtbot):
         """Testa que stop() chama stop() e close() no stream do sounddevice e limpa a referência."""

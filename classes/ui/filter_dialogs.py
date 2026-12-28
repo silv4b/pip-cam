@@ -10,41 +10,43 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from classes.ui.theme import apply_windows_dark_titlebar, get_app_stylesheet
+
 
 class FilterDialog(QDialog):
     """
-    Modal de diálogo utilizado para listar dispositivos (câmeras ou microfones)
+    Modal de diálogo moderno utilizado para listar dispositivos (câmeras ou microfones)
     e permitir que o usuário selecione quais deles deseja ocultar (ignorar).
     """
 
     def __init__(self, title, items_list, ignored_list, parent=None):
-        """
-        Inicializa o diálogo de filtro.
-
-        Args:
-            title (str): O título da janela do diálogo.
-            items_list (list): A lista de todos os dispositivos disponíveis.
-            ignored_list (list): A lista de dispositivos que já estão marcados como ignorados.
-            parent (QWidget, optional): O widget pai desta janela.
-        """
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setFixedWidth(440)
-        self.setFixedHeight(400)
-        self._layout = QVBoxLayout(self)
+        self.setStyleSheet(get_app_stylesheet())
+        self.setMinimumWidth(440)
+        self.setMinimumHeight(400)
 
-        self.label = QLabel("Selecione os itens que deseja OCULTAR:")
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(18, 16, 18, 16)
+        self._layout.setSpacing(12)
+
+        header = QLabel(title)
+        header.setObjectName("PageTitle")
+        self._layout.addWidget(header)
+
+        self.label = QLabel("Selecione os dispositivos que deseja ocultar das listas:")
+        self.label.setObjectName("PageSubtitle")
         self._layout.addWidget(self.label)
 
-        # ==========================================
-        # Sessão de Botões de Ação Rápida
-        # ==========================================
-
         bulk_layout = QHBoxLayout()
+        bulk_layout.setSpacing(8)
         self.btn_all = QPushButton("Marcar Todos")
+        self.btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_none = QPushButton("Desmarcar Todos")
+        self.btn_none.setCursor(Qt.CursorShape.PointingHandCursor)
         bulk_layout.addWidget(self.btn_all)
         bulk_layout.addWidget(self.btn_none)
+        bulk_layout.addStretch()
         self._layout.addLayout(bulk_layout)
 
         self.btn_all.clicked.connect(lambda: self.set_all_checks(Qt.CheckState.Checked))
@@ -52,19 +54,11 @@ class FilterDialog(QDialog):
             lambda: self.set_all_checks(Qt.CheckState.Unchecked)
         )
 
-        # ==========================================
-        # Sessão de Listagem de Itens (Checkbox)
-        # ==========================================
-
         self.list_widget = QListWidget()
         for item_data in items_list or []:
-            # Se for uma tupla (como nas câmeras antigas), pegamos o nome (index 0)
             name = item_data[0] if isinstance(item_data, tuple) else item_data
-
             item = QListWidgetItem(name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-
-            # Marca o checkbox se o item estiver na lista de ignorados
             item.setCheckState(
                 Qt.CheckState.Checked
                 if name in ignored_list
@@ -72,11 +66,7 @@ class FilterDialog(QDialog):
             )
             self.list_widget.addItem(item)
 
-        self._layout.addWidget(self.list_widget)
-
-        # ==========================================
-        # Sessão de Confirmação (OK/Cancel)
-        # ==========================================
+        self._layout.addWidget(self.list_widget, 1)
 
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -85,26 +75,17 @@ class FilterDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         self._layout.addWidget(self.buttons)
 
-    def set_all_checks(self, state):
-        """
-        Aplica um estado de verificação (marcado ou desmarcado) a todos
-        os itens da lista simultaneamente.
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_dark_titlebar(self)
 
-        Args:
-            state (Qt.CheckState): O estado a ser aplicado (Checked ou Unchecked).
-        """
+    def set_all_checks(self, state):
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             if item is not None:
                 item.setCheckState(state)
 
     def get_selected_items(self):
-        """
-        Coleta e retorna os textos de todos os itens que estão marcados.
-
-        Returns:
-            list: Lista contendo os nomes dos dispositivos selecionados (para serem ignorados).
-        """
         ignored = []
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
