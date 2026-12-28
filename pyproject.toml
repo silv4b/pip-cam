@@ -1,6 +1,6 @@
 [project]
 name = "pip-cam"
-version = "v1.2.3.1-alpha"
+version = "2.0.0"
 description = "Um widget de câmera flutuante, leve e customizável desenvolvido em Python e PyQt6."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -10,8 +10,6 @@ dependencies = [
     "opencv-python>=4.13.0.92",
     "pygrabber>=0.2",
     "pyqt6>=6.11.0",
-    "qt-themes>=0.4.0",
-    "qtpy>=2.4.3",
     "sounddevice>=0.5.5",
 ]
 
@@ -37,8 +35,9 @@ cov-html = "uv run coverage html"
 test = "uv run pytest --cov=classes --cov=utils --cov-report=term-missing"
 
 # development commands
-play = "uv run main.py"
-build = "uv run pyinstaller --noconfirm pipcamwin.spec"
+play = "python main.py"
+build = "python -m PyInstaller --noconfirm pipcamwin.spec"
+build-portable = "python -m PyInstaller --noconfirm pipcamportable.spec"
 
 # ruff commands
 ruff-fix = { shell = "ruff check . --fix" }
@@ -74,3 +73,6 @@ fail_under = 90 # Falha se a cobertura total for menor que 90%
 help = "Mostra o log desde uma versão específica"
 args = [{ name = "version", positional = true, required = true }]
 cmd = "git log $version..HEAD --oneline"
+
+[tool.setuptools.packages.find]
+include = ["classes*", "utils*"]
