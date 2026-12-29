@@ -4,7 +4,7 @@
 
 ![License](https://img.shields.io/github/license/silv4b/pip-cam)
 ![Release](https://img.shields.io/github/v/release/silv4b/pip-cam)
-![Tests](https://img.shields.io/badge/tests-233%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-260%20passing-brightgreen)
 ![Coverage](https://img.shields.io/badge/coverage-91%25-brightgreen)
 ![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat&logo=python&logoColor=white)
@@ -47,13 +47,23 @@ O aplicativo opera em dois modos:
 - **Widescreen (16:9)**: Proporção panorâmica 16:9 com cantos arredondados
 - **Vertical (9:16)**: Proporção vertical 9:16 ideal para shorts/reels
 
-### Interface Studio Dark e Pré-visualização Viva
+### Interface Studio Dark, Aparência e Pré-visualização Viva
 
-- Design escuro moderno com barra lateral recolhível, ícones vetoriais SVG, switches animados, sliders com hover fluido e rolagem inercial suave
-- Pré-visualização interativa em escala real (limitada ao espaço disponível do palco) com barra de controles flutuante responsiva (2 linhas ou grade compacta 3×3 em tamanhos menores)
-- Redefinição animada do enquadramento (Zoom, Alinhamento Y e X retornando suavemente ao padrão)
+- Design escuro moderno com barra lateral recolhível, ícones vetoriais SVG, switches animados, sliders com hover fluido, rolagem inercial suave e diálogos de aviso/confirmação estilizados (`ModernMessageDialog`)
+- **Presets de estilo em 1 clique** (*Reunião*, *Streamer*, *Discord* e *Minimalista*)
+- **Borda customizável:** estilos *Sólida* e *Gradiente* (2 cores + ângulo 0°–360°), além de cores configuráveis (*Cor em Silêncio* / *Cor ao Falar*) e *Brilho externo ao falar (Glow)* no modo *Sinalizador de Áudio*
+- **Overlay e efeitos:** *Cantos Arredondados* (`0–60px`), *Sombra projetada*, *Opacidade do Widget* (`30–100%`), *Opacidade no Click-Through* (`20–100%`) e *Badge visual de microfone mudo*
+- Pré-visualização interativa em escala real (limitada ao espaço disponível do palco) com barra de controles flutuante responsiva (ativada ao passar o mouse sobre o widget live) e seletor rápido de avatar
+- Redefinição animada do enquadramento (Zoom, Alinhamento Y e X retornando suavemente ao padrão) e reset de fábrica com reinício automático do aplicativo
 - Cross-fade 100% opaco ao alternar entre Câmera e Avatar e fade-in/fade-out ao iniciar e encerrar o widget
 - Opção configurável para ocultar ou manter o Launcher aberto ao iniciar o widget em modo câmera única
+
+### Ajustes de Imagem e Fundo Virtual da Webcam
+
+- **Ajustes rápidos em tempo real (OpenCV):** sliders de *Brilho*, *Contraste*, *Saturação* e filtros (*Natural*, *Preto e Branco*, *Quente*, *Frio* e *Vinheta*) com botão de redefinição
+- **Fundo Virtual da Webcam:** substitui ou desfoca o fundo real da câmera nos modos *Desfoque (Blur)*, *Cor Sólida*, *Gradiente* e *Imagem personalizada*
+  - **IA leve offline (sem tela verde):** segmentação em tempo real via `onnxruntime` usando o modelo embarcado `assets/models/selfie_segmentation.onnx` (*OpenCV Zoo PP-HumanSeg*, com suavização temporal e fallback automático para `cv2.dnn`)
+  - **Chroma Key (HSV):** remoção por cor configurável (verde/azul ou cor customizada) com controle de tolerância
 
 ### Performance e Usabilidade
 
@@ -70,11 +80,12 @@ O aplicativo opera em dois modos:
 - Cada widget mantém seu próprio estado (posição, tamanho, zoom, formato)
 - Navegue pelas câmeras disponíveis com atalhos globais
 
-### Modo Avatar
+### Biblioteca e Modo Avatar
 
-- Alterna entre feed de câmera ao vivo e uma foto de perfil estática
-- Suporta formatos PNG, JPG e JPEG
-- A imagem é cortada ao centro para preencher as dimensões do widget
+- Alterna entre feed de câmera ao vivo e fotos de perfil estáticas da sua biblioteca (PNG, JPG, JPEG e WebP), com importação múltipla e suporte a arrastar-e-soltar
+- Configuração individual por avatar: nome, formato, tamanho base, zoom, pan X/Y, espelhamento horizontal e borda própria (ou herdando a aba *Aparência*)
+- **Fundo para avatares transparentes (PNG/WebP):** modos *Transparente*, *Cor Sólida*, *Gradiente* e *Imagem*, configurável globalmente em *Aparência* ou individualmente por avatar
+- Sincronização ao vivo opcional com o widget flutuante aberto e troca rápida pelo dropdown da pré-visualização
 
 ### Sistema de Memória Inteligente
 
@@ -129,10 +140,12 @@ pip-cam/
 ├── inno-setup-action.iss        # Script para gerar instalador Windows
 ├── classes/
 │   ├── core/                    # Camada de lógica de negócio
+│   │   ├── avatar_manager.py    # Biblioteca de avatares, perfis individuais e importação de fundos
+│   │   ├── background_processor.py # Fundo virtual da webcam (IA ONNX offline + Chroma Key)
 │   │   ├── camera_worker.py     # Captura assíncrona de vídeo em QThread
 │   │   ├── config_manager.py    # Singleton de configuração com I/O atômico e debounced
 │   │   ├── device_manager.py    # Enumeração de câmera/microfone em passada única
-│   │   ├── video_processor.py   # Processamento de frames, máscaras e cross-fade
+│   │   ├── video_processor.py   # Processamento de frames, filtros, máscaras, efeitos e cross-fade
 │   │   ├── audio_analyzer.py    # Análise de RMS em tempo real e pool compartilhado
 │   │   └── hotkey_manager.py    # Atalhos globais (Win32 RegisterHotKey + fallback)
 │   ├── views/                   # Widgets principais de UI
@@ -141,7 +154,8 @@ pip-cam/
 │   ├── ui/                      # Componentes reutilizáveis de UI
 │   │   ├── theme.py             # Tokens semânticos, QSS global e Dark Titlebar Win10/11
 │   │   ├── icons.py             # Biblioteca de ícones vetoriais SVG HiDPI
-│   │   ├── modern_widgets.py    # Sliders, switches, VU meter, combos e preview vivo
+│   │   ├── avatar_widgets.py    # Galeria responsiva de avatares com miniaturas e drag-and-drop
+│   │   ├── modern_widgets.py    # Sliders, switches, VU meter, combos, diálogos e preview vivo
 │   │   ├── floating_toolbar.py  # Botões responsivos de controle do overlay
 │   │   ├── hotkey_dialog.py     # Gravador e editor de atalhos globais
 │   │   ├── filter_dialogs.py    # Diálogos de filtragem de dispositivos
@@ -149,9 +163,11 @@ pip-cam/
 │   └── shortcut_signals.py      # Definições de sinais PyQt
 ├── utils/
 │   ├── functions.py             # Config atômica, caminhos de recursos, multi-monitor
-│   └── logger.py                # Logging rotativo em arquivo
+│   └── logger.py                # Logging rotativo em arquivo com shutdown seguro
 ├── tests/                       # Suíte de testes automatizados
-├── assets/                      # Ícones e imagens
+├── assets/                      # Ícones, screenshots e modelo ONNX de segmentação
+│   └── models/
+│       └── selfie_segmentation.onnx
 └── docs/                        # Documentação adicional
 ```
 
@@ -166,12 +182,13 @@ Para detalhes de cada categoria de teste, consulte [docs/sobre-os-testes.md](doc
 ### Dependências Python
 
 ```text
-keyboard>=0.13.5         # Fallback de hooks globais de teclado (Linux/macOS)
-numpy>=2.2.6             # Operações numéricas para processamento de áudio
-opencv-python>=4.13.0.92 # Captura de vídeo e manipulação de frames
-pygrabber>=0.2           # Enumeração de dispositivos DirectShow (Windows)
-pyqt6>=6.11.0            # Bindings Qt6 para GUI e renderização SVG
-sounddevice>=0.5.5       # Stream de entrada de áudio
+keyboard>=0.13.5                     # Fallback de hooks globais de teclado (Linux/macOS)
+numpy>=2.2.6                         # Operações numéricas para áudio e vídeo
+onnxruntime>=1.23.2                  # Inferência CPU offline para fundo virtual por IA
+opencv-python>=4.13.0.92             # Captura de vídeo, filtros e Chroma Key
+pygrabber>=0.2; sys_platform=='win32'# Enumeração de dispositivos DirectShow (Windows)
+pyqt6>=6.11.0                        # Bindings Qt6 para GUI e renderização SVG
+sounddevice>=0.5.5                   # Stream de entrada de áudio
 ```
 
 ### Dependências de Desenvolvimento
