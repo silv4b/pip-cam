@@ -7,8 +7,9 @@ a = Analysis(
     datas=[
         ('assets/pipcam_icon.ico', 'assets'),
         ('assets/pipcam_icon.png', 'assets'),
+        ('assets/models/selfie_segmentation.onnx', 'assets/models'),
     ],
-    hiddenimports=['PyQt6.QtSvg'],
+    hiddenimports=['PyQt6.QtSvg', 'onnxruntime'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
