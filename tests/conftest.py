@@ -46,4 +46,8 @@ def mock_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "utils.functions.AVATAR_DIR", str(tmp_path / "pip_cam_config" / "avatars")
     )
+    monkeypatch.setattr(
+        "utils.functions.BACKGROUND_DIR",
+        str(tmp_path / "pip_cam_config" / "backgrounds"),
+    )
     monkeypatch.setattr("utils.functions.IS_WINDOWS", True)

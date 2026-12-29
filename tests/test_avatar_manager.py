@@ -359,3 +359,45 @@ class TestAvatarGalleryWidgets:
             gallery.dropEvent(drop_ev)
         assert len(blocker.args[0]) == 1
         assert blocker.args[0][0].endswith("drop.png")
+
+    def test_avatar_background_fields_and_import(self, tmp_path):
+        """Testa normalização, persistência por avatar e cópia de imagem de fundo."""
+        from classes.core.avatar_manager import (
+            AVATAR_BG_MODE_DEFAULT,
+            AVATAR_BG_MODE_GRADIENT,
+            AVATAR_BG_MODE_IMAGE,
+            bg_mode_to_ui_label,
+            ui_label_to_bg_mode,
+        )
+
+        assert ui_label_to_bg_mode(bg_mode_to_ui_label("")) == AVATAR_BG_MODE_DEFAULT
+        assert (
+            ui_label_to_bg_mode(bg_mode_to_ui_label(AVATAR_BG_MODE_GRADIENT))
+            == AVATAR_BG_MODE_GRADIENT
+        )
+
+        av_dir = tmp_path / "avatars"
+        bg_dir = tmp_path / "backgrounds"
+        img = _create_image(tmp_path / "av.png")
+        bg_src = _create_image(tmp_path / "bg.png", QColor(20, 40, 80))
+
+        copied_bg = AvatarManager.import_background_image(bg_src, bg_dir=str(bg_dir))
+        assert copied_bg and os.path.isfile(copied_bg)
+        assert AvatarManager.import_background_image(str(tmp_path / "missing.png")) == ""
+
+        configs = {"avatars": [], "selected_avatar_id": ""}
+        av = AvatarManager.add_avatar(configs, img, avatar_dir=str(av_dir))
+        assert av is not None
+        updated = AvatarManager.update_avatar(
+            configs,
+            av["id"],
+            bg_mode=AVATAR_BG_MODE_IMAGE,
+            bg_color="#112233",
+            bg_color_2="#445566",
+            bg_image=copied_bg,
+        )
+        assert updated is not None
+        assert updated["bg_mode"] == AVATAR_BG_MODE_IMAGE
+        assert updated["bg_image"] == copied_bg
+        assert configs["avatar_item_bg_mode"] == AVATAR_BG_MODE_IMAGE
+        assert configs["avatar_item_bg_image"] == copied_bg

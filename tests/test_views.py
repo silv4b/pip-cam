@@ -1544,12 +1544,174 @@ class TestLauncherView:
             with (
                 patch("classes.views.launcher.BASE_DIR", str(tmp_path / "reset_base")),
                 patch(
-                    "classes.views.launcher.QMessageBox.question",
+                    "classes.views.launcher.ModernMessageDialog.question",
                     return_value=16384,  # QMessageBox.StandardButton.Yes
                 ),
-                patch("classes.views.launcher.QMessageBox.information"),
-                patch("classes.views.launcher.QMessageBox.critical"),
+                patch("classes.views.launcher.ModernMessageDialog.information"),
+                patch("classes.views.launcher.ModernMessageDialog.critical") as mock_crit,
+                patch(
+                    "classes.views.launcher.QProcess.startDetached", return_value=True
+                ) as mock_restart,
                 patch("classes.views.launcher.QGuiApplication.quit"),
             ):
-                (tmp_path / "reset_base").mkdir(exist_ok=True)
+                from utils.logger import setup_logging, shutdown_logging
+
+                reset_base = tmp_path / "reset_base"
+                reset_logs = reset_base / "logs"
+                reset_logs.mkdir(parents=True, exist_ok=True)
+                shutdown_logging()
+                setup_logging(str(reset_logs))
                 launcher.confirm_reset_settings()
+                mock_crit.assert_not_called()
+                mock_restart.assert_called_once()
+                assert not reset_base.exists()
+
+    def test_appearance_presets_opacity_and_avatar_bg_flow(self, qtbot, tmp_path):
+        """Valida presets 1-clique, efeitos de aparência, opacidade Click-Through e fundo de avatar."""
+        from classes.core.config_manager import ConfigManager
+
+        ConfigManager._instance = None
+        av_dir = tmp_path / "avatars"
+        bg_dir = tmp_path / "backgrounds"
+        av_dir.mkdir()
+        bg_dir.mkdir()
+
+        with (
+            patch("classes.views.launcher.AVATAR_DIR", str(av_dir)),
+            patch("utils.functions.BACKGROUND_DIR", str(bg_dir)),
+            patch(
+                "classes.views.launcher.DeviceManager.get_cameras_with_indices",
+                return_value=[(0, "Cam 0")],
+            ),
+            patch(
+                "classes.views.launcher.DeviceManager.get_microphones_with_indices",
+                return_value=[(1, "Mic 1")],
+            ),
+            patch("classes.views.launcher.HotkeyManager") as mock_hk,
+            patch("classes.views.launcher.CameraWorker"),
+            patch("classes.views.launcher.AudioAnalyzer"),
+            patch("classes.views.pip_widget.CameraWorker"),
+            patch("classes.views.pip_widget.SharedAudioManager.acquire", return_value=None),
+            patch("classes.views.pip_widget.SharedAudioManager.release"),
+        ):
+            mock_hk.return_value.signals = ShortcutSignals()
+            mock_hk.return_value.get_active_hotkeys.return_value = {}
+            launcher = Launcher()
+            qtbot.add_widget(launcher)
+
+            # Aplica presets 1-clique
+            launcher.apply_appearance_preset("Streamer")
+            assert launcher.border_style_combo.currentText() == "Gradiente"
+            assert launcher.check_drop_shadow.isChecked() is True
+            assert launcher.corner_radius_slider.value() == 22
+
+            launcher.apply_appearance_preset("Discord")
+            assert launcher.border_mode_combo.currentText() == "Sinalizador de Áudio"
+            assert launcher.check_audio_glow.isChecked() is True
+
+            launcher.apply_appearance_preset("Reunião")
+            assert launcher.check_show_border.isChecked() is False
+
+            # Ajusta opacidade e fundo padrão de avatar
+            launcher.widget_opacity_slider.setValue(85)
+            launcher.ct_opacity_slider.setValue(50)
+            launcher.avatar_bg_mode_combo.setCurrentText("Gradiente")
+            launcher.save_current_launcher_settings()
+
+            saved = launcher.config_manager.configs
+            assert saved["widget_opacity"] == 85
+            assert saved["click_through_opacity"] == 50
+            assert saved["avatar_bg_mode"] == "Gradiente"
+
+            # Verifica comportamento de opacidade no PipCameraWidget com Click-Through
+            pip = PipCameraWidget(
+                size_val=240,
+                cam_index=0,
+                launcher=launcher,
+                mode="1:1 (Quadrado)",
+                mode_key="Cam 0_1:1 (Quadrado)",
+                pos_x=100,
+                pos_y=100,
+                widget_opacity=85,
+                click_through_opacity=50,
+                border_style="Gradiente",
+                corner_radius=20,
+                drop_shadow=True,
+                audio_idle_color="#111111",
+                audio_active_color="#00ff88",
+                audio_glow=True,
+                show_mute_badge=True,
+            )
+            qtbot.add_widget(pip)
+            assert pip._target_window_opacity() == pytest.approx(0.85)
+            pip.toggle_click_through()
+            assert pip.click_through is True
+            assert pip._target_window_opacity() == pytest.approx(0.50)
+
+            pip.apply_live_settings(
+                {
+                    "widget_opacity": 90,
+                    "click_through_opacity": 40,
+                    "corner_radius": 10,
+                    "drop_shadow": False,
+                    "border_style": "Sólida",
+                    "audio_glow": False,
+                    "show_mute_badge": False,
+                    "avatar_bg_mode": "Cor Sólida",
+                    "avatar_bg_color": "#223344",
+                }
+            )
+            assert pip.widget_opacity == 90
+            assert pip.click_through_opacity == 40
+            assert pip.corner_radius == 10
+            assert pip.border_style == "Sólida"
+            assert pip._target_window_opacity() == pytest.approx(0.40)
+
+            # Ajustes de imagem OpenCV e reset no Launcher
+            launcher.video_filter_combo.setCurrentText("Quente")
+            launcher.brightness_slider.setValue(20)
+            launcher.contrast_slider.setValue(120)
+            launcher.saturation_slider.setValue(80)
+            pip.apply_live_settings(launcher._collect_live_settings())
+            assert pip.video_filter == "Quente"
+            assert pip.video_brightness == 20
+            assert pip.video_contrast == 120
+            assert pip.video_saturation == 80
+
+            launcher._reset_image_adjustments()
+            assert launcher.video_filter_combo.currentText() == "Natural"
+            assert launcher.brightness_slider.value() == 0
+            assert launcher.contrast_slider.value() == 100
+            assert launcher.saturation_slider.value() == 100
+
+            # Fundo virtual da webcam (IA + Chroma Key) e live sync no widget
+            launcher.vbg_mode_combo.setCurrentText("Desfoque (Blur)")
+            launcher.vbg_engine_combo.setCurrentText("Chroma Key")
+            launcher.vbg_blur_slider.setValue(31)
+            launcher.vbg_chroma_tol_slider.setValue(55)
+            pip.apply_live_settings(launcher._collect_live_settings())
+            assert pip.virtual_bg_mode == "Desfoque (Blur)"
+            assert pip.virtual_bg_engine == "Chroma Key"
+            assert pip.virtual_bg_blur == 31
+            assert pip.virtual_bg_chroma_tolerance == 55
+
+            # Dropdown de avatar no preview não limpa o modelo ao selecionar avatar existente
+            img1 = tmp_path / "p1.png"
+            img2 = tmp_path / "p2.png"
+            p_tmp = QPixmap(64, 64)
+            p_tmp.fill(QColor("#ef4444"))
+            p_tmp.save(str(img1))
+            p_tmp.fill(QColor("#3b82f6"))
+            p_tmp.save(str(img2))
+            launcher._import_avatar_files([str(img1), str(img2)])
+            assert launcher.preview_avatar_combo.count() == 2
+            assert launcher.check_use_avatar._knob_pos == 1.0
+            with patch.object(
+                launcher.preview_avatar_combo,
+                "clear",
+                wraps=launcher.preview_avatar_combo.clear,
+            ) as mock_clear:
+                launcher._on_preview_avatar_combo_activated(0)
+                mock_clear.assert_not_called()
+            assert launcher.preview_avatar_combo.currentIndex() == 0
+            pip.close()

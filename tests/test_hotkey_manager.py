@@ -131,7 +131,7 @@ class TestHotkeyDialog:
         dialog.editors["toggle_visibility"].setKeySequence(QKeySequence("Ctrl+Alt+Z"))
         dialog.editors["toggle_avatar"].setKeySequence(QKeySequence("Ctrl+Alt+Z"))
 
-        with patch("classes.ui.hotkey_dialog.QMessageBox.warning") as mock_warn:
+        with patch("classes.ui.hotkey_dialog.ModernMessageDialog.warning") as mock_warn:
             dialog._validate_and_accept()
             mock_warn.assert_called_once()
             assert dialog.result() == 0

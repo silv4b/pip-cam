@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QImage, QPixmap
 
 from classes.core.video_processor import VideoProcessor
@@ -374,3 +375,210 @@ class TestProcessAvatar:
         assert normal.pixelColor(95, 50).red() == 0
         assert mirrored.pixelColor(95, 50).red() == 255
         assert mirrored.pixelColor(5, 50).red() == 0
+
+
+class TestAppearanceEffects:
+    def test_solid_gradient_shadow_glow_and_mute_badge(self, sample_frame):
+        """Testa borda sólida, gradiente, sombra, glow de áudio, cantos e badge de mudo."""
+        qimage = VideoProcessor.process_frame(sample_frame, 100, 50, 50, 200, 200)
+
+        for style in ("Sólida", "Gradiente"):
+            pix = VideoProcessor.create_masked_pixmap(
+                qimage,
+                200,
+                200,
+                "1:1 (Quadrado)",
+                "#5B7CFA",
+                border_width=6.0,
+                show_border=True,
+                corner_radius=0 if style == "Sólida" else 30,
+                border_style=style,
+                border_color_2="#EC4899",
+                border_gradient_angle=90,
+                drop_shadow=True,
+                glow_color="#2ecc71" if style == "Sólida" else "",
+                show_mute_badge=True,
+            )
+            assert isinstance(pix, QPixmap)
+            assert pix.width() == 200 and pix.height() == 200
+
+        # Também testa badge de mudo em modo Círculo
+        circle_pix = VideoProcessor.create_masked_pixmap(
+            qimage,
+            200,
+            200,
+            "Círculo",
+            "#2ecc71",
+            border_width=6.0,
+            show_border=True,
+            drop_shadow=True,
+            glow_color="#2ecc71",
+            show_mute_badge=True,
+        )
+        assert isinstance(circle_pix, QPixmap)
+        assert circle_pix.width() == 200
+
+    def test_transparent_avatar_background_modes(self):
+        """Fundo sólido, gradiente e imagem preenchem áreas transparentes do avatar."""
+        # Avatar totalmente transparente
+        transparent_img = QImage(100, 100, QImage.Format.Format_ARGB32)
+        transparent_img.fill(Qt.GlobalColor.transparent)
+
+        bg_pix = QPixmap(80, 80)
+        bg_pix.fill(QColor(255, 0, 128))
+
+        solid_out = VideoProcessor.create_masked_pixmap(
+            transparent_img,
+            100,
+            100,
+            "1:1 (Quadrado)",
+            "#5B7CFA",
+            show_border=False,
+            bg_mode="Cor Sólida",
+            bg_color="#102030",
+        )
+        center_solid = solid_out.toImage().pixelColor(50, 50)
+        assert (center_solid.red(), center_solid.green(), center_solid.blue()) == (
+            0x10,
+            0x20,
+            0x30,
+        )
+
+        grad_out = VideoProcessor.create_masked_pixmap(
+            transparent_img,
+            100,
+            100,
+            "1:1 (Quadrado)",
+            "#5B7CFA",
+            show_border=False,
+            bg_mode="Gradiente",
+            bg_color="#ff0000",
+            bg_color_2="#0000ff",
+        )
+        assert grad_out.toImage().pixelColor(50, 50).alpha() == 255
+
+        img_out = VideoProcessor.create_masked_pixmap(
+            transparent_img,
+            100,
+            100,
+            "1:1 (Quadrado)",
+            "#5B7CFA",
+            show_border=False,
+            bg_mode="Imagem",
+            bg_pixmap=bg_pix,
+        )
+        center_img = img_out.toImage().pixelColor(50, 50)
+        assert center_img.red() == 255 and center_img.blue() == 128
+
+    def test_audio_glow_and_shadow_never_shrink_or_bleed_inside(self):
+        """reserve_effect_pad mantém tamanho idêntico em silêncio/fala e shadow/glow ficam fora da borda."""
+        # Imagem opaca para testar consistência de tamanho entre silêncio e fala
+        opaque = QImage(200, 200, QImage.Format.Format_RGB888)
+        opaque.fill(QColor(10, 20, 30))
+
+        silent = VideoProcessor.create_masked_pixmap(
+            opaque,
+            200,
+            200,
+            "Círculo",
+            "#2d2d2d",
+            border_width=6.0,
+            show_border=True,
+            glow_color="",
+            reserve_effect_pad=True,
+        ).toImage()
+        speaking = VideoProcessor.create_masked_pixmap(
+            opaque,
+            200,
+            200,
+            "Círculo",
+            "#2ecc71",
+            border_width=6.0,
+            show_border=True,
+            glow_color="#2ecc71",
+            reserve_effect_pad=True,
+        ).toImage()
+
+        # Encontra primeira coluna x com a cor interna do vídeo (10, 20, 30) na linha central
+        def _first_inner_x(img: QImage) -> int:
+            for x in range(img.width()):
+                c = img.pixelColor(x, 100)
+                if (c.red(), c.green(), c.blue()) == (10, 20, 30):
+                    return x
+            return -1
+
+        assert _first_inner_x(silent) == _first_inner_x(speaking) > 0
+
+        # Avatar transparente: sombra e glow nunca devem vazar para dentro da área transparente
+        transparent = QImage(160, 160, QImage.Format.Format_ARGB32)
+        transparent.fill(Qt.GlobalColor.transparent)
+        out_trans = VideoProcessor.create_masked_pixmap(
+            transparent,
+            160,
+            160,
+            "Círculo",
+            "#2ecc71",
+            border_width=6.0,
+            show_border=True,
+            drop_shadow=True,
+            glow_color="#2ecc71",
+            reserve_effect_pad=True,
+            bg_mode="Transparente",
+        ).toImage()
+        assert out_trans.pixelColor(80, 80).alpha() == 0
+        # Mesmo logo por dentro da borda (sem anel interno de sombra/glow)
+        assert out_trans.pixelColor(30, 80).alpha() == 0
+
+
+class TestVideoAdjustments:
+    def test_neutral_adjustments_are_noop(self):
+        """Com valores padrão, retorna exatamente o mesmo array sem custo extra."""
+        frame = np.full((60, 80, 3), (40, 100, 180), dtype=np.uint8)
+        out = VideoProcessor.apply_video_adjustments(frame)
+        assert out is frame
+
+    def test_brightness_contrast_saturation_and_filters(self):
+        """Valida brilho, contraste, saturação e todos os filtros (P&B, Quente, Frio, Vinheta)."""
+        frame = np.full((60, 80, 3), (50, 110, 190), dtype=np.uint8)
+
+        brighter = VideoProcessor.apply_video_adjustments(frame, brightness=30)
+        assert int(brighter.mean()) > int(frame.mean())
+
+        darker = VideoProcessor.apply_video_adjustments(frame, brightness=-30)
+        assert int(darker.mean()) < int(frame.mean())
+
+        bw = VideoProcessor.apply_video_adjustments(
+            frame, video_filter="Preto e Branco"
+        )
+        assert bw[0, 0, 0] == bw[0, 0, 1] == bw[0, 0, 2]
+
+        desat = VideoProcessor.apply_video_adjustments(frame, saturation=0)
+        assert abs(int(desat[0, 0, 0]) - int(desat[0, 0, 2])) <= 2
+
+        warm = VideoProcessor.apply_video_adjustments(frame, video_filter="Quente")
+        assert int(warm[0, 0, 2]) >= int(frame[0, 0, 2])
+        assert int(warm[0, 0, 0]) <= int(frame[0, 0, 0])
+
+        cool = VideoProcessor.apply_video_adjustments(frame, video_filter="Frio")
+        assert int(cool[0, 0, 0]) >= int(frame[0, 0, 0])
+        assert int(cool[0, 0, 2]) <= int(frame[0, 0, 2])
+
+        vig = VideoProcessor.apply_video_adjustments(frame, video_filter="Vinheta")
+        # Centro deve ser mais claro que o canto
+        assert float(vig[30, 40].mean()) > float(vig[0, 0].mean())
+
+        # Integrado no process_frame
+        qimg = VideoProcessor.process_frame(
+            frame,
+            100,
+            50,
+            50,
+            80,
+            60,
+            brightness=10,
+            contrast=115,
+            saturation=120,
+            video_filter="Vinheta",
+        )
+        assert isinstance(qimg, QImage)
+        assert qimg.width() == 80 and qimg.height() == 60

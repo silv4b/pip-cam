@@ -1,5 +1,5 @@
-from PyQt6.QtCore import QPoint, QPointF, Qt
-from PyQt6.QtGui import QColor, QKeyEvent, QPixmap, QWheelEvent
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap, QWheelEvent
 from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from classes.ui.hotkey_dialog import HotkeyDialog, HotkeyRecorderEdit
@@ -276,8 +276,35 @@ class TestModernWidgets:
         preview.setPixmap(pix2)
         qtbot.wait_until(lambda: preview._crossfade_anim is None, timeout=500)
 
-        preview.enterEvent(None)
+        # Hover no canto vazio do painel NÃO exibe a toolbar
+        out_move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(5.0, 5.0),
+            QPointF(5.0, 5.0),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        preview.mouseMoveEvent(out_move)
+        assert not preview.toolbar.isVisible()
+
+        # Hover sobre o widget live (centro) exibe a toolbar
+        in_move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(preview.width() / 2.0, preview.height() / 2.0),
+            QPointF(preview.width() / 2.0, preview.height() / 2.0),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        preview.mouseMoveEvent(in_move)
         assert preview.toolbar.isVisible()
+
+        # Sair para fora do widget live (mas ainda dentro do painel) oculta a toolbar
+        preview.mouseMoveEvent(out_move)
+        qtbot.wait(150)
+        assert not preview.toolbar.isVisible()
+
         preview.leaveEvent(None)
         qtbot.wait(150)
 
@@ -357,3 +384,29 @@ class TestModernWidgets:
         assert dlg.get_hotkeys()["toggle_avatar"] == "alt+a"
         dlg._validate_and_accept()
         assert dlg.result() == HotkeyDialog.DialogCode.Accepted
+
+    def test_modern_message_dialog_variants_and_actions(self, qtbot):
+        """Valida renderização Studio Dark e retorno dos diálogos de aviso/confirmação."""
+        from classes.ui.modern_widgets import ModernMessageDialog
+
+        dlg_info = ModernMessageDialog("Aviso", "Mensagem de teste", variant="info")
+        qtbot.add_widget(dlg_info)
+        dlg_info.show()
+        assert dlg_info.btn_cancel is None
+        dlg_info.btn_confirm.click()
+        assert dlg_info.result() == dlg_info.DialogCode.Accepted
+
+        dlg_q = ModernMessageDialog(
+            "Confirmar Reset",
+            "Deseja apagar?",
+            variant="question",
+            confirm_text="Apagar Tudo",
+            cancel_text="Cancelar",
+            destructive=True,
+            default_cancel=True,
+        )
+        qtbot.add_widget(dlg_q)
+        dlg_q.show()
+        assert dlg_q.btn_cancel is not None
+        dlg_q.btn_cancel.click()
+        assert dlg_q.result() == dlg_q.DialogCode.Rejected
