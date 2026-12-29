@@ -73,3 +73,20 @@ def get_logger(name: str = "") -> logging.Logger:
     if not name:
         return logging.getLogger(_LOGGER_NAME)
     return logging.getLogger(f"{_LOGGER_NAME}.{name}")
+
+
+def shutdown_logging() -> None:
+    """
+    Fecha e remove handlers de arquivo do logger raiz para liberar locks no Windows
+    (ex.: antes de remover BASE_DIR em um factory reset).
+    """
+    global _configured
+    logger = logging.getLogger(_LOGGER_NAME)
+    for handler in list(logger.handlers):
+        try:
+            handler.flush()
+            handler.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        logger.removeHandler(handler)
+    _configured = False

@@ -8,13 +8,13 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
 
 from classes.core.hotkey_manager import format_hotkey_display, parse_hotkey_win32
 from classes.ui.icons import get_icon
+from classes.ui.modern_widgets import ModernMessageDialog
 from classes.ui.theme import COLORS, apply_windows_dark_titlebar, get_app_stylesheet
 from utils.functions import DEFAULT_HOTKEYS, IS_WINDOWS
 
@@ -351,7 +351,7 @@ class HotkeyDialog(QDialog):
             if not combo:
                 continue
             if combo in seen:
-                QMessageBox.warning(
+                ModernMessageDialog.warning(
                     self,
                     "Atalho Duplicado",
                     f"O atalho '{format_hotkey_display(combo)}' está atribuído para:\n"

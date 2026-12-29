@@ -35,6 +35,32 @@ _VALID_BORDER_MODES = {
     AVATAR_BORDER_MODE_AUDIO,
 }
 
+AVATAR_BG_MODE_DEFAULT = ""
+AVATAR_BG_MODE_TRANSPARENT = "Transparente"
+AVATAR_BG_MODE_SOLID = "Cor Sólida"
+AVATAR_BG_MODE_GRADIENT = "Gradiente"
+AVATAR_BG_MODE_IMAGE = "Imagem"
+
+AVATAR_BG_MODE_DEFAULT_LABEL = "Padrão (Aparência)"
+AVATAR_BG_GLOBAL_UI_OPTIONS = [
+    AVATAR_BG_MODE_TRANSPARENT,
+    AVATAR_BG_MODE_SOLID,
+    AVATAR_BG_MODE_GRADIENT,
+    AVATAR_BG_MODE_IMAGE,
+]
+AVATAR_BG_ITEM_UI_OPTIONS = [
+    AVATAR_BG_MODE_DEFAULT_LABEL,
+    *AVATAR_BG_GLOBAL_UI_OPTIONS,
+]
+
+_VALID_BG_MODES = {
+    AVATAR_BG_MODE_DEFAULT,
+    AVATAR_BG_MODE_TRANSPARENT,
+    AVATAR_BG_MODE_SOLID,
+    AVATAR_BG_MODE_GRADIENT,
+    AVATAR_BG_MODE_IMAGE,
+}
+
 
 def avatar_mode_to_ui_label(mode: str | None) -> str:
     """Converte o formato interno do avatar para o rótulo exibido na UI."""
@@ -62,6 +88,20 @@ def ui_label_to_border_mode(label: str | None) -> str:
     if label in (AVATAR_BORDER_MODE_SOLID, AVATAR_BORDER_MODE_AUDIO):
         return label
     return AVATAR_BORDER_MODE_DEFAULT
+
+
+def bg_mode_to_ui_label(mode: str | None) -> str:
+    """Converte o modo de fundo interno do avatar para o rótulo exibido na UI."""
+    if mode in AVATAR_BG_GLOBAL_UI_OPTIONS:
+        return str(mode)
+    return AVATAR_BG_MODE_DEFAULT_LABEL
+
+
+def ui_label_to_bg_mode(label: str | None) -> str:
+    """Converte o rótulo de fundo selecionado na UI para o valor interno persistido."""
+    if label in AVATAR_BG_GLOBAL_UI_OPTIONS:
+        return str(label)
+    return AVATAR_BG_MODE_DEFAULT
 
 
 def _default_name_from_path(path: str) -> str:
@@ -110,6 +150,13 @@ def normalize_avatar(entry: dict) -> dict:
 
     border_color = str(raw.get("border_color", "") or "").strip()
 
+    bg_mode = str(raw.get("bg_mode", "") or "").strip()
+    if bg_mode not in _VALID_BG_MODES:
+        bg_mode = AVATAR_BG_MODE_DEFAULT
+    bg_color = str(raw.get("bg_color", "") or "").strip()
+    bg_color_2 = str(raw.get("bg_color_2", "") or "").strip()
+    bg_image = str(raw.get("bg_image", "") or "").strip()
+
     return {
         "id": avatar_id,
         "name": name,
@@ -122,6 +169,10 @@ def normalize_avatar(entry: dict) -> dict:
         "size": size,
         "border_mode": border_mode,
         "border_color": border_color,
+        "bg_mode": bg_mode,
+        "bg_color": bg_color,
+        "bg_color_2": bg_color_2,
+        "bg_image": bg_image,
     }
 
 
@@ -138,6 +189,10 @@ def _sync_flat_keys_from_avatar(configs: dict, avatar: dict | None) -> None:
     configs["avatar_size"] = avatar["size"]
     configs["avatar_border_mode"] = avatar["border_mode"]
     configs["avatar_border_color"] = avatar["border_color"]
+    configs["avatar_item_bg_mode"] = avatar["bg_mode"]
+    configs["avatar_item_bg_color"] = avatar["bg_color"]
+    configs["avatar_item_bg_color_2"] = avatar["bg_color_2"]
+    configs["avatar_item_bg_image"] = avatar["bg_image"]
 
 
 class AvatarManager:
@@ -409,6 +464,10 @@ class AvatarManager:
                     "size",
                     "border_mode",
                     "border_color",
+                    "bg_mode",
+                    "bg_color",
+                    "bg_color_2",
+                    "bg_image",
                 ):
                     if key in updates:
                         merged[key] = updates[key]
@@ -475,5 +534,29 @@ class AvatarManager:
                 configs["avatar_size"] = DEFAULT_AVATAR_SIZE
                 configs["avatar_border_mode"] = AVATAR_BORDER_MODE_DEFAULT
                 configs["avatar_border_color"] = ""
+                configs["avatar_item_bg_mode"] = AVATAR_BG_MODE_DEFAULT
+                configs["avatar_item_bg_color"] = ""
+                configs["avatar_item_bg_color_2"] = ""
+                configs["avatar_item_bg_image"] = ""
 
         return True
+
+    @classmethod
+    def import_background_image(
+        cls, source_path: str, *, bg_dir: str | None = None
+    ) -> str:
+        """Copia uma imagem de fundo para BACKGROUND_DIR e retorna o caminho persistido."""
+        source_path = (source_path or "").strip()
+        if not source_path or not os.path.isfile(source_path):
+            return ""
+        ext = os.path.splitext(source_path)[1].lower()
+        if ext not in VALID_AVATAR_EXTENSIONS:
+            return ""
+        target_dir = bg_dir if bg_dir is not None else uf.BACKGROUND_DIR
+        try:
+            return cls._copy_to_avatar_dir(
+                source_path, uuid.uuid4().hex[:12], target_dir
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error("Erro ao copiar imagem de fundo '%s': %s", source_path, e)
+            return ""

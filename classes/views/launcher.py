@@ -4,6 +4,7 @@ import shutil
 from PyQt6.QtCore import (
     QEasingCurve,
     QParallelAnimationGroup,
+    QProcess,
     QPropertyAnimation,
     QSize,
     Qt,
@@ -33,6 +34,13 @@ from PyQt6.QtWidgets import (
 import utils.functions as uf
 from classes.core.audio_analyzer import AudioAnalyzer, SharedAudioManager
 from classes.core.avatar_manager import (
+    AVATAR_BG_GLOBAL_UI_OPTIONS,
+    AVATAR_BG_ITEM_UI_OPTIONS,
+    AVATAR_BG_MODE_DEFAULT,
+    AVATAR_BG_MODE_GRADIENT,
+    AVATAR_BG_MODE_IMAGE,
+    AVATAR_BG_MODE_SOLID,
+    AVATAR_BG_MODE_TRANSPARENT,
     AVATAR_BORDER_MODE_AUDIO,
     AVATAR_BORDER_MODE_DEFAULT,
     AVATAR_BORDER_MODE_SOLID,
@@ -41,16 +49,35 @@ from classes.core.avatar_manager import (
     AVATAR_MODE_UI_OPTIONS,
     AvatarManager,
     avatar_mode_to_ui_label,
+    bg_mode_to_ui_label,
     border_mode_to_ui_label,
     ui_label_to_avatar_mode,
+    ui_label_to_bg_mode,
     ui_label_to_border_mode,
+)
+from classes.core.background_processor import (
+    VBG_ENGINE_AI,
+    VBG_ENGINE_CHROMA,
+    VBG_MODE_BLUR,
+    VBG_MODE_GRADIENT,
+    VBG_MODE_IMAGE,
+    VBG_MODE_NONE,
+    VBG_MODE_SOLID,
+    VIRTUAL_BG_ENGINES,
+    VIRTUAL_BG_MODES,
 )
 from classes.core.camera_worker import CameraWorker
 from classes.core.config_manager import ConfigManager
 from classes.core.device_manager import DeviceManager
 from classes.core.hotkey_manager import HotkeyManager, format_hotkey_display
 from classes.core.video_processor import (
+    APPEARANCE_PRESETS,
+    BORDER_STYLE_GRADIENT,
+    BORDER_STYLE_SOLID,
+    BORDER_STYLES,
     SUPPORTED_MODES,
+    VIDEO_FILTER_NATURAL,
+    VIDEO_FILTERS,
     VideoProcessor,
     compute_dimensions,
     compute_preview_dimensions,
@@ -68,6 +95,7 @@ from classes.ui.modern_widgets import (
     HoverAnimatedButton,
     LivePreviewWidget,
     ModernComboBox,
+    ModernMessageDialog,
     SettingsCard,
     SidebarNavButton,
     SmoothScrollArea,
@@ -96,7 +124,7 @@ from utils.functions import (
     get_valid_window_pos,
     resource_path,
 )
-from utils.logger import get_logger
+from utils.logger import get_logger, shutdown_logging
 
 logger = get_logger("launcher")
 _INITIAL_AVATAR_DIR = AVATAR_DIR
@@ -152,6 +180,11 @@ class Launcher(QWidget):
         self._cached_avatar_pixmap: QPixmap | None = None
         self._cached_avatar_render_key: tuple | None = None
         self._cached_avatar_rendered: QPixmap | None = None
+        self._cached_bg_path: str = ""
+        self._cached_bg_pixmap: QPixmap | None = None
+        self._avatar_bg_image_path: str = ""
+        self._avatar_item_bg_image_path: str = ""
+        self._virtual_bg_image_path: str = ""
 
         self.mic_preview_analyzer: AudioAnalyzer | None = None
         self.mic_level_threshold: float = float(
@@ -170,6 +203,7 @@ class Launcher(QWidget):
         self._normal_pos = self.pos()
         self._was_maximized = False
         self._restoring_geometry = False
+        self._is_resetting = False
 
         # Debounce para salvar posição/tamanho da janela ao mover ou redimensionar
         self._pos_save_timer = QTimer(self)
@@ -357,6 +391,114 @@ class Launcher(QWidget):
         layout.addWidget(slider, 1)
         layout.addWidget(badge)
         return container
+
+    def _make_compact_color_control(
+        self,
+        placeholder: str,
+        dialog_title: str,
+        on_change,
+    ) -> tuple[QWidget, QLineEdit, QPushButton]:
+        container = QWidget()
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        swatch = QLabel()
+        swatch.setFixedSize(22, 22)
+
+        line_edit = QLineEdit()
+        line_edit.setFixedHeight(34)
+        line_edit.setPlaceholderText(placeholder)
+
+        def _update_swatch(hex_str: str):
+            col = QColor(hex_str.strip())
+            fill = col.name() if col.isValid() else placeholder
+            swatch.setStyleSheet(
+                f"background-color: {fill}; border: 1px solid rgba(255,255,255,0.22); "
+                "border-radius: 6px;"
+            )
+
+        _update_swatch(placeholder)
+
+        def _on_text(text: str):
+            stripped = text.strip()
+            if (
+                len(stripped) in (4, 7)
+                and stripped.startswith("#")
+                and QColor(stripped).isValid()
+            ):
+                _update_swatch(stripped)
+                on_change()
+
+        def _on_edit_done():
+            _update_swatch(line_edit.text())
+            on_change()
+
+        def _pick():
+            cur = QColor(line_edit.text().strip() or placeholder)
+            if not cur.isValid():
+                cur = QColor(placeholder)
+            picked = QColorDialog.getColor(cur, self, dialog_title)
+            if picked.isValid():
+                line_edit.setText(picked.name())
+                _update_swatch(picked.name())
+                on_change()
+
+        line_edit.textChanged.connect(_on_text)
+        line_edit.editingFinished.connect(_on_edit_done)
+        line_edit._sync_swatch = _update_swatch  # type: ignore[attr-defined]
+
+        btn = HoverAnimatedButton(
+            "Seletor",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            radius=8,
+        )
+        btn.setFixedHeight(34)
+        btn.setFixedWidth(74)
+        btn.clicked.connect(_pick)
+
+        row.addWidget(swatch)
+        row.addWidget(line_edit, 1)
+        row.addWidget(btn)
+        return container, line_edit, btn
+
+    def _make_bg_image_control(
+        self, on_choose, on_clear
+    ) -> tuple[QWidget, QLineEdit, QPushButton, QPushButton]:
+        container = QWidget()
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        path_edit = QLineEdit()
+        path_edit.setFixedHeight(34)
+        path_edit.setReadOnly(True)
+        path_edit.setPlaceholderText("Nenhuma imagem selecionada")
+
+        btn_choose = HoverAnimatedButton(
+            "Escolher",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            radius=8,
+        )
+        btn_choose.setFixedHeight(34)
+        btn_choose.setFixedWidth(78)
+        btn_choose.clicked.connect(on_choose)
+
+        btn_clear = self._make_icon_btn("x", "Remover imagem de fundo", size=34, icon_size=14)
+        btn_clear.clicked.connect(on_clear)
+
+        row.addWidget(path_edit, 1)
+        row.addWidget(btn_choose)
+        row.addWidget(btn_clear)
+        return container, path_edit, btn_choose, btn_clear
 
     def _wrap_page(self, cards: list[QWidget]) -> QScrollArea:
         page = QWidget()
@@ -1010,8 +1152,74 @@ class Launcher(QWidget):
 
         self.card_avatar_border.add_custom_widget(self._avatar_border_group)
 
+        # Card 4: Fundo Individual deste Avatar (para PNG/WebP transparentes)
+        self.card_avatar_bg = SettingsCard("Fundo deste Avatar", "image")
+        self._avatar_bg_group = FadeEnabledGroup()
+
+        self.avatar_item_bg_mode_combo = ModernComboBox()
+        self.avatar_item_bg_mode_combo.setFixedHeight(34)
+        self.avatar_item_bg_mode_combo.addItems(AVATAR_BG_ITEM_UI_OPTIONS)
+        self.avatar_item_bg_mode_combo.currentTextChanged.connect(
+            self._on_avatar_bg_mode_changed
+        )
+        self._avatar_bg_group.add_widget_row(
+            "Modo de Fundo", self.avatar_item_bg_mode_combo
+        )
+
+        (
+            self.avatar_item_bg_color_container,
+            self.avatar_item_bg_color_input,
+            self.btn_avatar_item_bg_color,
+        ) = self._make_compact_color_control(
+            "#161A24",
+            "Escolha a cor de fundo do avatar",
+            self._on_avatar_detail_changed,
+        )
+        self._avatar_bg_group.add_widget_row(
+            "Cor de Fundo", self.avatar_item_bg_color_container
+        )
+
+        (
+            self.avatar_item_bg_color_2_container,
+            self.avatar_item_bg_color_2_input,
+            self.btn_avatar_item_bg_color_2,
+        ) = self._make_compact_color_control(
+            "#5B7CFA",
+            "Escolha a segunda cor do gradiente",
+            self._on_avatar_detail_changed,
+        )
+        self._avatar_bg_group.add_widget_row(
+            "Segunda Cor", self.avatar_item_bg_color_2_container
+        )
+
+        (
+            self.avatar_item_bg_image_container,
+            self.avatar_item_bg_image_edit,
+            self.btn_avatar_item_bg_image,
+            self.btn_avatar_item_bg_clear,
+        ) = self._make_bg_image_control(
+            self.choose_avatar_item_bg_image, self.clear_avatar_item_bg_image
+        )
+        self._avatar_bg_group.add_widget_row(
+            "Imagem de Fundo", self.avatar_item_bg_image_container
+        )
+
+        self.avatar_item_bg_hint = QLabel(
+            "Herda o fundo padrão da aba Aparência (útil para PNG/WebP transparentes)."
+        )
+        self.avatar_item_bg_hint.setObjectName("FieldHint")
+        self.avatar_item_bg_hint.setWordWrap(True)
+        self._avatar_bg_group.add_custom_widget(self.avatar_item_bg_hint)
+
+        self.card_avatar_bg.add_custom_widget(self._avatar_bg_group)
+
         return self._wrap_page(
-            [self.card_avatar_library, self.card_avatar, self.card_avatar_border]
+            [
+                self.card_avatar_library,
+                self.card_avatar,
+                self.card_avatar_border,
+                self.card_avatar_bg,
+            ]
         )
 
     # ==========================================
@@ -1019,6 +1227,38 @@ class Launcher(QWidget):
     # ==========================================
 
     def _build_appearance_page(self) -> QScrollArea:
+        # Card 0: Presets de Estilo (1 clique)
+        self.card_presets = SettingsCard("Presets de Estilo", "settings")
+        presets_row_widget = QWidget()
+        presets_layout = QHBoxLayout(presets_row_widget)
+        presets_layout.setContentsMargins(0, 0, 0, 0)
+        presets_layout.setSpacing(8)
+        self.preset_buttons: dict[str, QPushButton] = {}
+        for preset_name in APPEARANCE_PRESETS:
+            btn = HoverAnimatedButton(
+                preset_name,
+                bg=COLORS["bg_input"],
+                hover_bg=COLORS["bg_input_hover"],
+                pressed_bg="#1B202E",
+                border="#2A3042",
+                hover_border=COLORS["accent"],
+                radius=8,
+            )
+            btn.setFixedHeight(34)
+            btn.setStyleSheet("font-size: 12px; font-weight: 600;")
+            btn.clicked.connect(
+                lambda _checked=False, p=preset_name: self.apply_appearance_preset(p)
+            )
+            presets_layout.addWidget(btn, 1)
+            self.preset_buttons[preset_name] = btn
+        self.card_presets.add_custom_widget(presets_row_widget)
+        preset_hint = QLabel(
+            "Aplica um perfil completo de borda, cantos, sombra e opacidade em um clique."
+        )
+        preset_hint.setObjectName("FieldHint")
+        preset_hint.setWordWrap(True)
+        self.card_presets.add_custom_widget(preset_hint)
+
         # Card 1: Borda
         self.card_border = SettingsCard("Borda", "palette")
 
@@ -1037,6 +1277,15 @@ class Launcher(QWidget):
             self.check_show_border,
             "Pode ser alternada a qualquer momento com Alt+B",
         )
+
+        self.border_style_combo = ModernComboBox()
+        self.border_style_combo.setFixedHeight(34)
+        self.border_style_combo.addItems(BORDER_STYLES)
+        self.border_style_combo.currentTextChanged.connect(
+            self._update_border_style_visibility
+        )
+        self.border_style_combo.currentTextChanged.connect(self._on_setting_changed)
+        self.card_border.add_widget_row("Estilo da Borda", self.border_style_combo)
 
         # Container de cor (swatches + hex + picker)
         self.color_container = QWidget()
@@ -1073,6 +1322,69 @@ class Launcher(QWidget):
         color_outer.addLayout(color_input_row)
         self.card_border.add_widget_row("Cor da Borda", self.color_container)
 
+        (
+            self.color_2_container,
+            self.color_2_input,
+            self.btn_color_2,
+        ) = self._make_compact_color_control(
+            "#A855F7",
+            "Escolha a segunda cor do gradiente",
+            self._on_setting_changed,
+        )
+        self.card_border.add_widget_row("Segunda Cor", self.color_2_container)
+
+        self.gradient_angle_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.gradient_angle_slider.setRange(0, 360)
+        self.gradient_angle_slider.setSingleStep(15)
+        self.gradient_angle_slider.setValue(45)
+        self.gradient_angle_label = QLabel("45°")
+        self.gradient_angle_slider.valueChanged.connect(
+            lambda v: self.gradient_angle_label.setText(f"{v}°")
+        )
+        self.gradient_angle_slider.valueChanged.connect(self._on_setting_changed)
+        self.gradient_angle_container = self._make_slider_control(
+            self.gradient_angle_slider, self.gradient_angle_label
+        )
+        self.card_border.add_widget_row(
+            "Ângulo do Gradiente", self.gradient_angle_container
+        )
+
+        # Controles de cor do modo Sinalizador de Áudio
+        (
+            self.audio_idle_color_container,
+            self.audio_idle_color_input,
+            self.btn_audio_idle_color,
+        ) = self._make_compact_color_control(
+            "#2d2d2d",
+            "Cor da borda em silêncio",
+            self._on_setting_changed,
+        )
+        self.card_border.add_widget_row(
+            "Cor em Silêncio", self.audio_idle_color_container
+        )
+
+        (
+            self.audio_active_color_container,
+            self.audio_active_color_input,
+            self.btn_audio_active_color,
+        ) = self._make_compact_color_control(
+            "#2ecc71",
+            "Cor da borda ao falar",
+            self._on_setting_changed,
+        )
+        self.card_border.add_widget_row(
+            "Cor ao Falar", self.audio_active_color_container
+        )
+
+        self.check_audio_glow = ToggleSwitch()
+        self.check_audio_glow.setChecked(True)
+        self.check_audio_glow.stateChanged.connect(self._on_setting_changed)
+        self.card_border.add_toggle_row(
+            "Brilho ao falar (Glow)",
+            self.check_audio_glow,
+            "Adiciona um halo luminoso suave ao detectar voz",
+        )
+
         self.border_width_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.border_width_slider.setRange(2, 14)
         self.border_width_slider.setValue(6)
@@ -1088,7 +1400,310 @@ class Launcher(QWidget):
             ),
         )
 
-        return self._wrap_page([self.card_border])
+        # Card 2: Overlay e Efeitos
+        self.card_overlay_fx = SettingsCard("Overlay e Efeitos", "frame")
+
+        self.corner_radius_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.corner_radius_slider.setRange(0, 60)
+        self.corner_radius_slider.setValue(25)
+        self.corner_radius_label = QLabel("25px")
+        self.corner_radius_slider.valueChanged.connect(
+            lambda v: self.corner_radius_label.setText(f"{v}px")
+        )
+        self.corner_radius_slider.valueChanged.connect(self._on_setting_changed)
+        self.card_overlay_fx.add_widget_row(
+            "Cantos Arredondados",
+            self._make_slider_control(
+                self.corner_radius_slider, self.corner_radius_label
+            ),
+            hint="Aplicado nos formatos 1:1, 4:3, 16:9 e 9:16 (0px = cantos retos)",
+        )
+
+        self.check_drop_shadow = ToggleSwitch()
+        self.check_drop_shadow.setChecked(False)
+        self.check_drop_shadow.stateChanged.connect(self._on_setting_changed)
+        self.card_overlay_fx.add_toggle_row(
+            "Sombra projetada",
+            self.check_drop_shadow,
+            "Destaca o widget sobre janelas claras ou escuras",
+        )
+
+        self.widget_opacity_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.widget_opacity_slider.setRange(30, 100)
+        self.widget_opacity_slider.setValue(100)
+        self.widget_opacity_label = QLabel("100%")
+        self.widget_opacity_slider.valueChanged.connect(
+            lambda v: self.widget_opacity_label.setText(f"{v}%")
+        )
+        self.widget_opacity_slider.valueChanged.connect(self._on_setting_changed)
+        self.card_overlay_fx.add_widget_row(
+            "Opacidade do Widget",
+            self._make_slider_control(
+                self.widget_opacity_slider, self.widget_opacity_label
+            ),
+        )
+
+        self.ct_opacity_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.ct_opacity_slider.setRange(20, 100)
+        self.ct_opacity_slider.setValue(65)
+        self.ct_opacity_label = QLabel("65%")
+        self.ct_opacity_slider.valueChanged.connect(
+            lambda v: self.ct_opacity_label.setText(f"{v}%")
+        )
+        self.ct_opacity_slider.valueChanged.connect(self._on_setting_changed)
+        self.card_overlay_fx.add_widget_row(
+            "Opacidade no Click-Through",
+            self._make_slider_control(self.ct_opacity_slider, self.ct_opacity_label),
+            hint="Transparência aplicada enquanto a posição estiver travada",
+        )
+
+        self.check_show_mute_badge = ToggleSwitch()
+        self.check_show_mute_badge.setChecked(True)
+        self.check_show_mute_badge.stateChanged.connect(self._on_setting_changed)
+        self.card_overlay_fx.add_toggle_row(
+            "Badge de microfone mudo",
+            self.check_show_mute_badge,
+            "Mostra ícone discreto no canto quando o microfone estiver mutado",
+        )
+
+        # Card 3: Fundo Padrão de Avatares Transparentes
+        self.card_avatar_bg_global = SettingsCard("Fundo de Avatares", "image")
+
+        self.avatar_bg_mode_combo = ModernComboBox()
+        self.avatar_bg_mode_combo.setFixedHeight(34)
+        self.avatar_bg_mode_combo.addItems(AVATAR_BG_GLOBAL_UI_OPTIONS)
+        self.avatar_bg_mode_combo.currentTextChanged.connect(
+            self._on_global_avatar_bg_changed
+        )
+        self.card_avatar_bg_global.add_widget_row(
+            "Fundo Padrão", self.avatar_bg_mode_combo
+        )
+
+        (
+            self.avatar_bg_color_container,
+            self.avatar_bg_color_input,
+            self.btn_avatar_bg_color,
+        ) = self._make_compact_color_control(
+            "#161A24",
+            "Cor padrão de fundo dos avatares",
+            self._on_global_avatar_bg_changed,
+        )
+        self.card_avatar_bg_global.add_widget_row(
+            "Cor de Fundo", self.avatar_bg_color_container
+        )
+
+        (
+            self.avatar_bg_color_2_container,
+            self.avatar_bg_color_2_input,
+            self.btn_avatar_bg_color_2,
+        ) = self._make_compact_color_control(
+            "#5B7CFA",
+            "Segunda cor do gradiente de fundo",
+            self._on_global_avatar_bg_changed,
+        )
+        self.card_avatar_bg_global.add_widget_row(
+            "Segunda Cor", self.avatar_bg_color_2_container
+        )
+
+        (
+            self.avatar_bg_image_container,
+            self.avatar_bg_image_edit,
+            self.btn_avatar_bg_image,
+            self.btn_avatar_bg_clear,
+        ) = self._make_bg_image_control(
+            self.choose_global_avatar_bg_image, self.clear_global_avatar_bg_image
+        )
+        self.card_avatar_bg_global.add_widget_row(
+            "Imagem de Fundo", self.avatar_bg_image_container
+        )
+
+        bg_global_hint = QLabel(
+            "Preenche áreas transparentes de avatares PNG/WebP. Pode ser personalizado por avatar na aba Avatares."
+        )
+        bg_global_hint.setObjectName("FieldHint")
+        bg_global_hint.setWordWrap(True)
+        self.card_avatar_bg_global.add_custom_widget(bg_global_hint)
+
+        # Card 4: Ajustes Rápidos de Imagem (OpenCV)
+        self.card_image_adjustments = SettingsCard("Ajustes de Imagem", "sliders")
+
+        self.video_filter_combo = ModernComboBox()
+        self.video_filter_combo.setFixedHeight(34)
+        self.video_filter_combo.addItems(VIDEO_FILTERS)
+        self.video_filter_combo.currentTextChanged.connect(self._on_setting_changed)
+        self.card_image_adjustments.add_widget_row("Filtro", self.video_filter_combo)
+
+        self.brightness_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.brightness_slider.setRange(-50, 50)
+        self.brightness_slider.setValue(0)
+        self.brightness_label = QLabel("0")
+        self.brightness_slider.valueChanged.connect(
+            lambda v: self.brightness_label.setText(f"{v:+d}" if v != 0 else "0")
+        )
+        self.brightness_slider.valueChanged.connect(self._on_setting_changed)
+        self.card_image_adjustments.add_widget_row(
+            "Brilho",
+            self._make_slider_control(self.brightness_slider, self.brightness_label),
+        )
+
+        self.contrast_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.contrast_slider.setRange(50, 150)
+        self.contrast_slider.setValue(100)
+        self.contrast_label = QLabel("100%")
+        self.contrast_slider.valueChanged.connect(
+            lambda v: self.contrast_label.setText(f"{v}%")
+        )
+        self.contrast_slider.valueChanged.connect(self._on_setting_changed)
+        self.card_image_adjustments.add_widget_row(
+            "Contraste",
+            self._make_slider_control(self.contrast_slider, self.contrast_label),
+        )
+
+        self.saturation_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.saturation_slider.setRange(0, 200)
+        self.saturation_slider.setValue(100)
+        self.saturation_label = QLabel("100%")
+        self.saturation_slider.valueChanged.connect(
+            lambda v: self.saturation_label.setText(f"{v}%")
+        )
+        self.saturation_slider.valueChanged.connect(self._on_setting_changed)
+        self.card_image_adjustments.add_widget_row(
+            "Saturação",
+            self._make_slider_control(self.saturation_slider, self.saturation_label),
+        )
+
+        self.btn_reset_image_adjustments = HoverAnimatedButton(
+            "Redefinir Ajustes de Imagem",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            text_color=COLORS["text_secondary"],
+            hover_text_color=COLORS["text_primary"],
+            radius=8,
+        )
+        self.btn_reset_image_adjustments.setStyleSheet(
+            "font-size: 12px; font-weight: 600;"
+        )
+        self.btn_reset_image_adjustments.setIcon(
+            get_icon("rotate-ccw", color=COLORS["text_secondary"], size=14)
+        )
+        self.btn_reset_image_adjustments.setIconSize(QSize(14, 14))
+        self.btn_reset_image_adjustments.setFixedHeight(34)
+        self.btn_reset_image_adjustments.clicked.connect(
+            self._reset_image_adjustments
+        )
+        self.card_image_adjustments.add_custom_widget(self.btn_reset_image_adjustments)
+
+        # Card 5: Fundo Virtual da Webcam (IA offline + Chroma Key)
+        self.card_virtual_bg = SettingsCard("Fundo Virtual da Webcam", "video")
+
+        self.vbg_mode_combo = ModernComboBox()
+        self.vbg_mode_combo.setFixedHeight(34)
+        self.vbg_mode_combo.addItems(VIRTUAL_BG_MODES)
+        self.vbg_mode_combo.currentTextChanged.connect(self._on_virtual_bg_changed)
+        self.card_virtual_bg.add_widget_row("Modo de Fundo", self.vbg_mode_combo)
+
+        self.vbg_engine_combo = ModernComboBox()
+        self.vbg_engine_combo.setFixedHeight(34)
+        self.vbg_engine_combo.addItems(VIRTUAL_BG_ENGINES)
+        self.vbg_engine_combo.currentTextChanged.connect(self._on_virtual_bg_changed)
+        self.card_virtual_bg.add_widget_row("Segmentação", self.vbg_engine_combo)
+
+        self.vbg_blur_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.vbg_blur_slider.setRange(5, 55)
+        self.vbg_blur_slider.setSingleStep(2)
+        self.vbg_blur_slider.setValue(21)
+        self.vbg_blur_label = QLabel("21")
+        self.vbg_blur_slider.valueChanged.connect(
+            lambda v: self.vbg_blur_label.setText(str(v))
+        )
+        self.vbg_blur_slider.valueChanged.connect(self._on_setting_changed)
+        self.vbg_blur_container = self._make_slider_control(
+            self.vbg_blur_slider, self.vbg_blur_label
+        )
+        self.card_virtual_bg.add_widget_row(
+            "Intensidade do Blur", self.vbg_blur_container
+        )
+
+        (
+            self.vbg_color_container,
+            self.vbg_color_input,
+            self.btn_vbg_color,
+        ) = self._make_compact_color_control(
+            "#161A24",
+            "Cor do fundo virtual da webcam",
+            self._on_setting_changed,
+        )
+        self.card_virtual_bg.add_widget_row("Cor de Fundo", self.vbg_color_container)
+
+        (
+            self.vbg_color_2_container,
+            self.vbg_color_2_input,
+            self.btn_vbg_color_2,
+        ) = self._make_compact_color_control(
+            "#5B7CFA",
+            "Segunda cor do gradiente da webcam",
+            self._on_setting_changed,
+        )
+        self.card_virtual_bg.add_widget_row("Segunda Cor", self.vbg_color_2_container)
+
+        (
+            self.vbg_image_container,
+            self.vbg_image_edit,
+            self.btn_vbg_image,
+            self.btn_vbg_image_clear,
+        ) = self._make_bg_image_control(
+            self.choose_virtual_bg_image, self.clear_virtual_bg_image
+        )
+        self.card_virtual_bg.add_widget_row("Imagem de Fundo", self.vbg_image_container)
+
+        (
+            self.vbg_chroma_color_container,
+            self.vbg_chroma_color_input,
+            self.btn_vbg_chroma_color,
+        ) = self._make_compact_color_control(
+            "#00ff00",
+            "Cor do Chroma Key (verde/azul)",
+            self._on_setting_changed,
+        )
+        self.card_virtual_bg.add_widget_row(
+            "Cor do Chroma Key", self.vbg_chroma_color_container
+        )
+
+        self.vbg_chroma_tol_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.vbg_chroma_tol_slider.setRange(5, 100)
+        self.vbg_chroma_tol_slider.setValue(45)
+        self.vbg_chroma_tol_label = QLabel("45%")
+        self.vbg_chroma_tol_slider.valueChanged.connect(
+            lambda v: self.vbg_chroma_tol_label.setText(f"{v}%")
+        )
+        self.vbg_chroma_tol_slider.valueChanged.connect(self._on_setting_changed)
+        self.vbg_chroma_tol_container = self._make_slider_control(
+            self.vbg_chroma_tol_slider, self.vbg_chroma_tol_label
+        )
+        self.card_virtual_bg.add_widget_row(
+            "Tolerância Chroma", self.vbg_chroma_tol_container
+        )
+
+        self.vbg_hint = QLabel(
+            "Substitui ou desfoca o fundo real da webcam usando IA offline (sem tela verde) ou Chroma Key."
+        )
+        self.vbg_hint.setObjectName("FieldHint")
+        self.vbg_hint.setWordWrap(True)
+        self.card_virtual_bg.add_custom_widget(self.vbg_hint)
+
+        return self._wrap_page(
+            [
+                self.card_presets,
+                self.card_border,
+                self.card_overlay_fx,
+                self.card_image_adjustments,
+                self.card_virtual_bg,
+                self.card_avatar_bg_global,
+            ]
+        )
 
     # ==========================================
     # Página 3: Áudio e Sistema
@@ -1325,7 +1940,7 @@ class Launcher(QWidget):
         preview_av_icon.setFixedSize(16, 16)
         preview_av_icon.setToolTip("Template de Avatar")
         self.preview_avatar_combo = ModernComboBox()
-        self.preview_avatar_combo.setFixedHeight(32)
+        self.preview_avatar_combo.setFixedHeight(34)
         self.preview_avatar_combo.setToolTip("Escolher template de avatar no preview")
         self.preview_avatar_combo.activated.connect(
             self._on_preview_avatar_combo_activated
@@ -1509,7 +2124,7 @@ class Launcher(QWidget):
                         f"• {format_hotkey_display(hk)} ({act})"
                         for act, hk in failed
                     )
-                    QMessageBox.warning(
+                    ModernMessageDialog.warning(
                         self,
                         "Alguns atalhos não puderam ser registrados",
                         "Os atalhos abaixo podem estar em uso por outro aplicativo:\n\n"
@@ -1569,6 +2184,15 @@ class Launcher(QWidget):
     def _current_avatar_border_mode(self) -> str:
         return ui_label_to_border_mode(self.avatar_border_mode_combo.currentText())
 
+    def _current_avatar_bg_mode(self) -> str:
+        return ui_label_to_bg_mode(self.avatar_item_bg_mode_combo.currentText())
+
+    def _set_compact_color_value(self, line_edit: QLineEdit, hex_val: str):
+        line_edit.setText(hex_val)
+        sync_fn = getattr(line_edit, "_sync_swatch", None)
+        if callable(sync_fn):
+            sync_fn(hex_val)
+
     def refresh_launcher_ui(self, rescan_devices: bool = True):
         """Atualiza todos os controles do Launcher a partir do ConfigManager."""
         self.all_configs = self.config_manager.configs
@@ -1582,7 +2206,34 @@ class Launcher(QWidget):
             self.mode_combo,
             self.size_input,
             self.color_input,
+            self.color_2_input,
+            self.border_style_combo,
+            self.gradient_angle_slider,
             self.border_mode_combo,
+            self.audio_idle_color_input,
+            self.audio_active_color_input,
+            self.check_audio_glow,
+            self.corner_radius_slider,
+            self.check_drop_shadow,
+            self.widget_opacity_slider,
+            self.ct_opacity_slider,
+            self.check_show_mute_badge,
+            self.avatar_bg_mode_combo,
+            self.avatar_bg_color_input,
+            self.avatar_bg_color_2_input,
+            self.avatar_bg_image_edit,
+            self.video_filter_combo,
+            self.brightness_slider,
+            self.contrast_slider,
+            self.saturation_slider,
+            self.vbg_mode_combo,
+            self.vbg_engine_combo,
+            self.vbg_blur_slider,
+            self.vbg_color_input,
+            self.vbg_color_2_input,
+            self.vbg_image_edit,
+            self.vbg_chroma_color_input,
+            self.vbg_chroma_tol_slider,
             self.mic_combo,
             self.zoom_slider,
             self.pan_slider,
@@ -1613,6 +2264,10 @@ class Launcher(QWidget):
             self.check_avatar_mirror,
             self.avatar_border_mode_combo,
             self.avatar_color_input,
+            self.avatar_item_bg_mode_combo,
+            self.avatar_item_bg_color_input,
+            self.avatar_item_bg_color_2_input,
+            self.avatar_item_bg_image_edit,
         ):
             if rescan_devices or self.cam_combo.count() == 0:
                 self.populate_cameras()
@@ -1634,12 +2289,148 @@ class Launcher(QWidget):
             self.color_input.setText(border_color)
             self.color_swatches.set_active_color(border_color)
 
+            b_style = str(self.all_configs.get("border_style", BORDER_STYLE_SOLID))
+            self.border_style_combo.setCurrentText(
+                b_style if b_style in BORDER_STYLES else BORDER_STYLE_SOLID
+            )
+            self._set_compact_color_value(
+                self.color_2_input,
+                str(self.all_configs.get("border_color_2", "#A855F7") or "#A855F7"),
+            )
+            g_angle = max(
+                0, min(360, int(self.all_configs.get("border_gradient_angle", 45)))
+            )
+            self.gradient_angle_slider.setValue(g_angle)
+            self.gradient_angle_label.setText(f"{g_angle}°")
+
+            self._set_compact_color_value(
+                self.audio_idle_color_input,
+                str(self.all_configs.get("audio_idle_color", "#2d2d2d") or "#2d2d2d"),
+            )
+            self._set_compact_color_value(
+                self.audio_active_color_input,
+                str(
+                    self.all_configs.get("audio_active_color", "#2ecc71") or "#2ecc71"
+                ),
+            )
+            self.check_audio_glow.setChecked(
+                bool(self.all_configs.get("audio_glow", True))
+            )
+
             self.check_show_border.setChecked(
                 bool(self.all_configs.get("show_border", True))
             )
             bw = int(self.all_configs.get("border_width", 6))
             self.border_width_slider.setValue(bw)
             self.border_width_label.setText(f"{bw}px")
+
+            c_rad = max(0, min(60, int(self.all_configs.get("corner_radius", 25))))
+            self.corner_radius_slider.setValue(c_rad)
+            self.corner_radius_label.setText(f"{c_rad}px")
+            self.check_drop_shadow.setChecked(
+                bool(self.all_configs.get("drop_shadow", False))
+            )
+            w_op = max(30, min(100, int(self.all_configs.get("widget_opacity", 100))))
+            self.widget_opacity_slider.setValue(w_op)
+            self.widget_opacity_label.setText(f"{w_op}%")
+            ct_op = max(
+                20, min(100, int(self.all_configs.get("click_through_opacity", 65)))
+            )
+            self.ct_opacity_slider.setValue(ct_op)
+            self.ct_opacity_label.setText(f"{ct_op}%")
+            self.check_show_mute_badge.setChecked(
+                bool(self.all_configs.get("show_mute_badge", True))
+            )
+
+            g_bg_mode = str(
+                self.all_configs.get("avatar_bg_mode", AVATAR_BG_MODE_TRANSPARENT)
+                or AVATAR_BG_MODE_TRANSPARENT
+            )
+            if g_bg_mode in AVATAR_BG_GLOBAL_UI_OPTIONS:
+                self.avatar_bg_mode_combo.setCurrentText(g_bg_mode)
+            self._set_compact_color_value(
+                self.avatar_bg_color_input,
+                str(self.all_configs.get("avatar_bg_color", "#161A24") or "#161A24"),
+            )
+            self._set_compact_color_value(
+                self.avatar_bg_color_2_input,
+                str(self.all_configs.get("avatar_bg_color_2", "#5B7CFA") or "#5B7CFA"),
+            )
+            self._avatar_bg_image_path = str(
+                self.all_configs.get("avatar_bg_image", "") or ""
+            )
+            self.avatar_bg_image_edit.setText(
+                os.path.basename(self._avatar_bg_image_path)
+                if self._avatar_bg_image_path
+                else ""
+            )
+
+            v_filter = str(
+                self.all_configs.get("video_filter", VIDEO_FILTER_NATURAL)
+                or VIDEO_FILTER_NATURAL
+            )
+            if v_filter in VIDEO_FILTERS:
+                self.video_filter_combo.setCurrentText(v_filter)
+            v_bright = max(
+                -50, min(50, int(self.all_configs.get("video_brightness", 0)))
+            )
+            self.brightness_slider.setValue(v_bright)
+            self.brightness_label.setText(f"{v_bright:+d}" if v_bright != 0 else "0")
+            v_cont = max(
+                50, min(150, int(self.all_configs.get("video_contrast", 100)))
+            )
+            self.contrast_slider.setValue(v_cont)
+            self.contrast_label.setText(f"{v_cont}%")
+            v_sat = max(
+                0, min(200, int(self.all_configs.get("video_saturation", 100)))
+            )
+            self.saturation_slider.setValue(v_sat)
+            self.saturation_label.setText(f"{v_sat}%")
+
+            vbg_mode = str(
+                self.all_configs.get("virtual_bg_mode", VBG_MODE_NONE) or VBG_MODE_NONE
+            )
+            if vbg_mode in VIRTUAL_BG_MODES:
+                self.vbg_mode_combo.setCurrentText(vbg_mode)
+            vbg_eng = str(
+                self.all_configs.get("virtual_bg_engine", VBG_ENGINE_AI)
+                or VBG_ENGINE_AI
+            )
+            if vbg_eng in VIRTUAL_BG_ENGINES:
+                self.vbg_engine_combo.setCurrentText(vbg_eng)
+            vbg_blur = max(5, min(55, int(self.all_configs.get("virtual_bg_blur", 21))))
+            self.vbg_blur_slider.setValue(vbg_blur)
+            self.vbg_blur_label.setText(str(vbg_blur))
+            self._set_compact_color_value(
+                self.vbg_color_input,
+                str(self.all_configs.get("virtual_bg_color", "#161A24") or "#161A24"),
+            )
+            self._set_compact_color_value(
+                self.vbg_color_2_input,
+                str(
+                    self.all_configs.get("virtual_bg_color_2", "#5B7CFA") or "#5B7CFA"
+                ),
+            )
+            self._virtual_bg_image_path = str(
+                self.all_configs.get("virtual_bg_image", "") or ""
+            )
+            self.vbg_image_edit.setText(
+                os.path.basename(self._virtual_bg_image_path)
+                if self._virtual_bg_image_path
+                else ""
+            )
+            self._set_compact_color_value(
+                self.vbg_chroma_color_input,
+                str(
+                    self.all_configs.get("virtual_bg_chroma_color", "#00ff00")
+                    or "#00ff00"
+                ),
+            )
+            vbg_tol = max(
+                5, min(100, int(self.all_configs.get("virtual_bg_chroma_tolerance", 45)))
+            )
+            self.vbg_chroma_tol_slider.setValue(vbg_tol)
+            self.vbg_chroma_tol_label.setText(f"{vbg_tol}%")
 
             selected_avatar = AvatarManager.get_selected_avatar(self.all_configs)
             self._selected_avatar_id = (
@@ -1719,6 +2510,9 @@ class Launcher(QWidget):
 
         self._refresh_avatar_gallery()
         self._update_avatar_border_controls()
+        self._update_avatar_bg_controls()
+        self._update_global_avatar_bg_controls()
+        self._update_virtual_bg_controls()
         self._update_avatar_size_bounds_hint()
         self.toggle_border_config(border_mode)
         self.apply_mode_preview()
@@ -2147,6 +2941,8 @@ class Launcher(QWidget):
             self._avatar_options_group.finish_immediately()
         if hasattr(self, "_avatar_border_group"):
             self._avatar_border_group.finish_immediately()
+        if hasattr(self, "_avatar_bg_group"):
+            self._avatar_bg_group.finish_immediately()
         if 0 <= index < len(self._page_headers):
             title, subtitle = self._page_headers[index]
             self.page_title_label.setText(title)
@@ -2257,13 +3053,214 @@ class Launcher(QWidget):
 
     def toggle_border_config(self, mode_text):
         is_solid = mode_text == "Cor Sólida"
+        is_audio = mode_text == AVATAR_BORDER_MODE_AUDIO
+        self.card_border.set_row_visible(self.border_style_combo, is_solid)
         self.card_border.set_row_visible(self.color_container, is_solid)
+        self.card_border.set_row_visible(self.audio_idle_color_container, is_audio)
+        self.card_border.set_row_visible(self.audio_active_color_container, is_audio)
+        self.card_border.set_row_visible(self.check_audio_glow, is_audio)
+        self._update_border_style_visibility()
         if hasattr(self, "avatar_gallery"):
             self.avatar_gallery.refresh_global_border(
                 self.color_input.text().strip() or "#5B7CFA", mode_text
             )
         self._update_avatar_controls_visibility()
         self._sync_mic_preview_state()
+
+    def _update_border_style_visibility(self, *_args):
+        is_solid_mode = self.border_mode_combo.currentText() == "Cor Sólida"
+        is_grad = (
+            is_solid_mode
+            and self.border_style_combo.currentText() == BORDER_STYLE_GRADIENT
+        )
+        self.card_border.set_row_visible(self.color_2_container, is_grad)
+        self.card_border.set_row_visible(self.gradient_angle_container, is_grad)
+
+    def _update_global_avatar_bg_controls(self):
+        mode = self.avatar_bg_mode_combo.currentText()
+        show_c1 = mode in (AVATAR_BG_MODE_SOLID, AVATAR_BG_MODE_GRADIENT)
+        show_c2 = mode == AVATAR_BG_MODE_GRADIENT
+        show_img = mode == AVATAR_BG_MODE_IMAGE
+        self.card_avatar_bg_global.set_row_visible(
+            self.avatar_bg_color_container, show_c1
+        )
+        self.card_avatar_bg_global.set_row_visible(
+            self.avatar_bg_color_2_container, show_c2
+        )
+        self.card_avatar_bg_global.set_row_visible(
+            self.avatar_bg_image_container, show_img
+        )
+
+    def _on_global_avatar_bg_changed(self, *_args):
+        self._update_global_avatar_bg_controls()
+        if hasattr(self, "avatar_gallery"):
+            self.avatar_gallery.refresh_global_border(
+                self.color_input.text().strip() or "#5B7CFA",
+                self.border_mode_combo.currentText(),
+                global_bg_mode=self.avatar_bg_mode_combo.currentText(),
+                global_bg_color=self.avatar_bg_color_input.text().strip() or "#161A24",
+                global_bg_color_2=self.avatar_bg_color_2_input.text().strip()
+                or "#5B7CFA",
+                global_bg_image=self._avatar_bg_image_path,
+            )
+        self._on_setting_changed()
+
+    def choose_global_avatar_bg_image(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher Imagem de Fundo dos Avatares",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not file_path:
+            return
+        copied = AvatarManager.import_background_image(file_path)
+        if not copied:
+            return
+        self._avatar_bg_image_path = copied
+        self.avatar_bg_image_edit.setText(os.path.basename(copied))
+        self._cached_bg_path = ""
+        self._on_global_avatar_bg_changed()
+
+    def clear_global_avatar_bg_image(self):
+        if not self._avatar_bg_image_path:
+            return
+        self._avatar_bg_image_path = ""
+        self.avatar_bg_image_edit.setText("")
+        self._cached_bg_path = ""
+        self._on_global_avatar_bg_changed()
+
+    def apply_appearance_preset(self, preset_name: str):
+        """Aplica um preset de estilo completo (1 clique) na aba Aparência."""
+        preset = APPEARANCE_PRESETS.get(preset_name)
+        if not preset:
+            return
+        with block_signals(
+            self.border_mode_combo,
+            self.check_show_border,
+            self.border_style_combo,
+            self.color_input,
+            self.color_2_input,
+            self.gradient_angle_slider,
+            self.audio_idle_color_input,
+            self.audio_active_color_input,
+            self.check_audio_glow,
+            self.border_width_slider,
+            self.corner_radius_slider,
+            self.check_drop_shadow,
+            self.widget_opacity_slider,
+            self.check_show_mute_badge,
+        ):
+            if "border_mode" in preset:
+                self.border_mode_combo.setCurrentText(preset["border_mode"])
+            if "show_border" in preset:
+                self.check_show_border.setChecked(bool(preset["show_border"]))
+            if "border_style" in preset:
+                self.border_style_combo.setCurrentText(preset["border_style"])
+            if "border_color" in preset:
+                self.color_input.setText(preset["border_color"])
+                self.color_swatches.set_active_color(preset["border_color"])
+            if "border_color_2" in preset:
+                self._set_compact_color_value(
+                    self.color_2_input, preset["border_color_2"]
+                )
+            if "border_gradient_angle" in preset:
+                ang = int(preset["border_gradient_angle"])
+                self.gradient_angle_slider.setValue(ang)
+                self.gradient_angle_label.setText(f"{ang}°")
+            if "audio_idle_color" in preset:
+                self._set_compact_color_value(
+                    self.audio_idle_color_input, preset["audio_idle_color"]
+                )
+            if "audio_active_color" in preset:
+                self._set_compact_color_value(
+                    self.audio_active_color_input, preset["audio_active_color"]
+                )
+            if "audio_glow" in preset:
+                self.check_audio_glow.setChecked(bool(preset["audio_glow"]))
+            if "border_width" in preset:
+                bw = int(preset["border_width"])
+                self.border_width_slider.setValue(bw)
+                self.border_width_label.setText(f"{bw}px")
+            if "corner_radius" in preset:
+                cr = int(preset["corner_radius"])
+                self.corner_radius_slider.setValue(cr)
+                self.corner_radius_label.setText(f"{cr}px")
+            if "drop_shadow" in preset:
+                self.check_drop_shadow.setChecked(bool(preset["drop_shadow"]))
+            if "widget_opacity" in preset:
+                op = int(preset["widget_opacity"])
+                self.widget_opacity_slider.setValue(op)
+                self.widget_opacity_label.setText(f"{op}%")
+            if "show_mute_badge" in preset:
+                self.check_show_mute_badge.setChecked(bool(preset["show_mute_badge"]))
+
+        self.toggle_border_config(self.border_mode_combo.currentText())
+        self._on_setting_changed()
+
+    def _reset_image_adjustments(self):
+        """Restaura filtro, brilho, contraste e saturação para o padrão."""
+        with block_signals(
+            self.video_filter_combo,
+            self.brightness_slider,
+            self.contrast_slider,
+            self.saturation_slider,
+        ):
+            self.video_filter_combo.setCurrentText(VIDEO_FILTER_NATURAL)
+            self.brightness_slider.setValue(0)
+            self.contrast_slider.setValue(100)
+            self.saturation_slider.setValue(100)
+        self.brightness_label.setText("0")
+        self.contrast_label.setText("100%")
+        self.saturation_label.setText("100%")
+        self._on_setting_changed()
+
+    def _update_virtual_bg_controls(self):
+        mode = self.vbg_mode_combo.currentText()
+        active = mode != VBG_MODE_NONE
+        is_chroma = active and self.vbg_engine_combo.currentText() == VBG_ENGINE_CHROMA
+        self.card_virtual_bg.set_row_visible(self.vbg_engine_combo, active)
+        self.card_virtual_bg.set_row_visible(
+            self.vbg_blur_container, mode == VBG_MODE_BLUR
+        )
+        self.card_virtual_bg.set_row_visible(
+            self.vbg_color_container, mode in (VBG_MODE_SOLID, VBG_MODE_GRADIENT)
+        )
+        self.card_virtual_bg.set_row_visible(
+            self.vbg_color_2_container, mode == VBG_MODE_GRADIENT
+        )
+        self.card_virtual_bg.set_row_visible(
+            self.vbg_image_container, mode == VBG_MODE_IMAGE
+        )
+        self.card_virtual_bg.set_row_visible(self.vbg_chroma_color_container, is_chroma)
+        self.card_virtual_bg.set_row_visible(self.vbg_chroma_tol_container, is_chroma)
+
+    def _on_virtual_bg_changed(self, *_args):
+        self._update_virtual_bg_controls()
+        self._on_setting_changed()
+
+    def choose_virtual_bg_image(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher Imagem de Fundo Virtual",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not file_path:
+            return
+        copied = AvatarManager.import_background_image(file_path)
+        if not copied:
+            return
+        self._virtual_bg_image_path = copied
+        self.vbg_image_edit.setText(os.path.basename(copied))
+        self._on_setting_changed()
+
+    def clear_virtual_bg_image(self):
+        if not self._virtual_bg_image_path:
+            return
+        self._virtual_bg_image_path = ""
+        self.vbg_image_edit.setText("")
+        self._on_setting_changed()
 
     def _cancel_framing_reset_anim(self):
         if self._framing_reset_anim is not None:
@@ -2495,6 +3492,18 @@ class Launcher(QWidget):
                 or self.color_input.text().strip()
                 or "#5B7CFA"
             )
+            av_bg_mode = avatar.get("bg_mode", AVATAR_BG_MODE_DEFAULT)
+            av_bg_c1 = (
+                avatar.get("bg_color", "")
+                or self.avatar_bg_color_input.text().strip()
+                or "#161A24"
+            )
+            av_bg_c2 = (
+                avatar.get("bg_color_2", "")
+                or self.avatar_bg_color_2_input.text().strip()
+                or "#5B7CFA"
+            )
+            av_bg_img = avatar.get("bg_image", "")
         else:
             name = ""
             av_mode = str(self.all_configs.get("avatar_mode", "") or "")
@@ -2509,6 +3518,18 @@ class Launcher(QWidget):
                 or self.color_input.text().strip()
                 or "#5B7CFA"
             )
+            av_bg_mode = str(self.all_configs.get("avatar_item_bg_mode", "") or "")
+            av_bg_c1 = (
+                str(self.all_configs.get("avatar_item_bg_color", "") or "")
+                or self.avatar_bg_color_input.text().strip()
+                or "#161A24"
+            )
+            av_bg_c2 = (
+                str(self.all_configs.get("avatar_item_bg_color_2", "") or "")
+                or self.avatar_bg_color_2_input.text().strip()
+                or "#5B7CFA"
+            )
+            av_bg_img = str(self.all_configs.get("avatar_item_bg_image", "") or "")
 
         self.avatar_name_input.setText(name)
         self.avatar_mode_combo.setCurrentText(avatar_mode_to_ui_label(av_mode))
@@ -2528,24 +3549,49 @@ class Launcher(QWidget):
         )
         self.avatar_color_input.setText(av_b_color)
         self.avatar_color_swatches.set_active_color(av_b_color)
+        self.avatar_item_bg_mode_combo.setCurrentText(bg_mode_to_ui_label(av_bg_mode))
+        self._set_compact_color_value(self.avatar_item_bg_color_input, av_bg_c1)
+        self._set_compact_color_value(self.avatar_item_bg_color_2_input, av_bg_c2)
+        self._avatar_item_bg_image_path = av_bg_img
+        self.avatar_item_bg_image_edit.setText(
+            os.path.basename(av_bg_img) if av_bg_img else ""
+        )
 
     def _sync_preview_avatar_combo(self):
         if not hasattr(self, "preview_avatar_combo"):
             return
         avatars = AvatarManager.get_avatars(self.all_configs)
-        with block_signals(self.preview_avatar_combo):
-            self.preview_avatar_combo.clear()
+        combo = self.preview_avatar_combo
+        with block_signals(combo):
             if not avatars:
-                self.preview_avatar_combo.addItem("Nenhum avatar salvo", "")
-                self.preview_avatar_combo.setEnabled(False)
+                if combo.count() != 1 or combo.itemData(0) != "":
+                    combo.clear()
+                    combo.addItem("Nenhum avatar salvo", "")
+                combo.setCurrentIndex(0)
+                combo.setEnabled(False)
                 return
-            self.preview_avatar_combo.setEnabled(True)
+
+            combo.setEnabled(True)
+            desired_ids = [av["id"] for av in avatars]
+            current_ids = [combo.itemData(i) for i in range(combo.count())]
+            if current_ids == desired_ids:
+                # Atualiza apenas rótulos alterados sem limpar o modelo (evita bugar o popup aberto)
+                for idx, av in enumerate(avatars):
+                    name = av.get("name", "Avatar")
+                    if combo.itemText(idx) != name:
+                        combo.setItemText(idx, name)
+            else:
+                combo.clear()
+                for av in avatars:
+                    combo.addItem(av.get("name", "Avatar"), av["id"])
+
             selected_idx = 0
-            for idx, av in enumerate(avatars):
-                self.preview_avatar_combo.addItem(av.get("name", "Avatar"), av["id"])
-                if av["id"] == self._selected_avatar_id:
+            for idx, av_id in enumerate(desired_ids):
+                if av_id == self._selected_avatar_id:
                     selected_idx = idx
-            self.preview_avatar_combo.setCurrentIndex(selected_idx)
+                    break
+            if combo.currentIndex() != selected_idx:
+                combo.setCurrentIndex(selected_idx)
 
     def _on_preview_avatar_combo_activated(self, index: int):
         avatar_id = self.preview_avatar_combo.itemData(index)
@@ -2560,8 +3606,76 @@ class Launcher(QWidget):
             global_border_color=self.color_input.text().strip() or "#5B7CFA",
             global_border_mode=self.border_mode_combo.currentText(),
             global_mode=self.mode_combo.currentText(),
+            global_bg_mode=self.avatar_bg_mode_combo.currentText(),
+            global_bg_color=self.avatar_bg_color_input.text().strip() or "#161A24",
+            global_bg_color_2=self.avatar_bg_color_2_input.text().strip() or "#5B7CFA",
+            global_bg_image=self._avatar_bg_image_path,
         )
         self._sync_preview_avatar_combo()
+
+    def _update_avatar_bg_controls(self):
+        bg_mode = self._current_avatar_bg_mode()
+        show_c1 = bg_mode in (AVATAR_BG_MODE_SOLID, AVATAR_BG_MODE_GRADIENT)
+        show_c2 = bg_mode == AVATAR_BG_MODE_GRADIENT
+        show_img = bg_mode == AVATAR_BG_MODE_IMAGE
+        self._avatar_bg_group.set_row_visible(
+            self.avatar_item_bg_color_container, show_c1
+        )
+        self._avatar_bg_group.set_row_visible(
+            self.avatar_item_bg_color_2_container, show_c2
+        )
+        self._avatar_bg_group.set_row_visible(
+            self.avatar_item_bg_image_container, show_img
+        )
+        if bg_mode == AVATAR_BG_MODE_DEFAULT:
+            self.avatar_item_bg_hint.setText(
+                "Herda o fundo padrão da aba Aparência (útil para PNG/WebP transparentes)."
+            )
+        elif bg_mode == AVATAR_BG_MODE_TRANSPARENT:
+            self.avatar_item_bg_hint.setText(
+                "Mantém áreas transparentes deste avatar vazadas sobre a tela."
+            )
+        elif bg_mode == AVATAR_BG_MODE_SOLID:
+            self.avatar_item_bg_hint.setText(
+                "Preenche áreas transparentes deste avatar com uma cor sólida exclusiva."
+            )
+        elif bg_mode == AVATAR_BG_MODE_GRADIENT:
+            self.avatar_item_bg_hint.setText(
+                "Preenche áreas transparentes deste avatar com gradiente exclusivo."
+            )
+        else:
+            self.avatar_item_bg_hint.setText(
+                "Usa uma imagem exclusiva atrás das áreas transparentes deste avatar."
+            )
+
+    def _on_avatar_bg_mode_changed(self, _label: str):
+        self._update_avatar_bg_controls()
+        self._on_avatar_detail_changed()
+
+    def choose_avatar_item_bg_image(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher Imagem de Fundo deste Avatar",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not file_path:
+            return
+        copied = AvatarManager.import_background_image(file_path)
+        if not copied:
+            return
+        self._avatar_item_bg_image_path = copied
+        self.avatar_item_bg_image_edit.setText(os.path.basename(copied))
+        self._cached_bg_path = ""
+        self._on_avatar_detail_changed()
+
+    def clear_avatar_item_bg_image(self):
+        if not self._avatar_item_bg_image_path:
+            return
+        self._avatar_item_bg_image_path = ""
+        self.avatar_item_bg_image_edit.setText("")
+        self._cached_bg_path = ""
+        self._on_avatar_detail_changed()
 
     def _update_avatar_border_controls(self):
         av_mode = self._current_avatar_border_mode()
@@ -2613,6 +3727,7 @@ class Launcher(QWidget):
         do_anim = animate and self.card_avatar.isVisible()
         self._avatar_options_group.set_enabled_animated(has_avatar, animate=do_anim)
         self._avatar_border_group.set_enabled_animated(has_avatar, animate=do_anim)
+        self._avatar_bg_group.set_enabled_animated(has_avatar, animate=do_anim)
         self.btn_remove_avatar.setEnabled(has_avatar)
         self.btn_preview_avatar.setEnabled(has_avatar)
         self.check_use_avatar.setEnabled(has_avatar)
@@ -2676,6 +3791,10 @@ class Launcher(QWidget):
             self.check_avatar_mirror,
             self.avatar_border_mode_combo,
             self.avatar_color_input,
+            self.avatar_item_bg_mode_combo,
+            self.avatar_item_bg_color_input,
+            self.avatar_item_bg_color_2_input,
+            self.avatar_item_bg_image_edit,
         ):
             self._populate_avatar_editor_fields(selected)
             if self._cached_avatar_pixmap is not None:
@@ -2689,6 +3808,7 @@ class Launcher(QWidget):
 
         self._refresh_avatar_gallery()
         self._update_avatar_border_controls()
+        self._update_avatar_bg_controls()
         self._update_avatar_size_bounds_hint()
         self._update_avatar_controls_visibility(animate=True)
         self._sync_mic_preview_state()
@@ -2722,6 +3842,10 @@ class Launcher(QWidget):
             self.check_avatar_mirror,
             self.avatar_border_mode_combo,
             self.avatar_color_input,
+            self.avatar_item_bg_mode_combo,
+            self.avatar_item_bg_color_input,
+            self.avatar_item_bg_color_2_input,
+            self.avatar_item_bg_image_edit,
         ):
             self._populate_avatar_editor_fields(selected)
             if self._cached_avatar_pixmap is not None:
@@ -2735,6 +3859,7 @@ class Launcher(QWidget):
 
         self._refresh_avatar_gallery()
         self._update_avatar_border_controls()
+        self._update_avatar_bg_controls()
         self._update_avatar_size_bounds_hint()
         self._update_avatar_controls_visibility(animate=True)
         self._sync_mic_preview_state()
@@ -2769,6 +3894,10 @@ class Launcher(QWidget):
             self.check_avatar_mirror,
             self.avatar_border_mode_combo,
             self.avatar_color_input,
+            self.avatar_item_bg_mode_combo,
+            self.avatar_item_bg_color_input,
+            self.avatar_item_bg_color_2_input,
+            self.avatar_item_bg_image_edit,
         ):
             if selected is None:
                 self.btn_preview_avatar.setChecked(False)
@@ -2780,6 +3909,7 @@ class Launcher(QWidget):
 
         self._refresh_avatar_gallery()
         self._update_avatar_border_controls()
+        self._update_avatar_bg_controls()
         self._update_avatar_size_bounds_hint()
         self._update_avatar_controls_visibility(animate=True)
         if self.btn_preview_avatar.isChecked() and self._cached_avatar_pixmap:
@@ -2800,6 +3930,22 @@ class Launcher(QWidget):
                 if av_mode == AVATAR_BORDER_MODE_SOLID
                 else ""
             )
+            av_bg_mode = self._current_avatar_bg_mode()
+            av_bg_c1 = (
+                self.avatar_item_bg_color_input.text().strip()
+                if av_bg_mode in (AVATAR_BG_MODE_SOLID, AVATAR_BG_MODE_GRADIENT)
+                else ""
+            )
+            av_bg_c2 = (
+                self.avatar_item_bg_color_2_input.text().strip()
+                if av_bg_mode == AVATAR_BG_MODE_GRADIENT
+                else ""
+            )
+            av_bg_img = (
+                self._avatar_item_bg_image_path
+                if av_bg_mode == AVATAR_BG_MODE_IMAGE
+                else ""
+            )
             updated = AvatarManager.update_avatar(
                 self.all_configs,
                 self._selected_avatar_id,
@@ -2812,6 +3958,10 @@ class Launcher(QWidget):
                 mirror=self.check_avatar_mirror.isChecked(),
                 border_mode=av_mode,
                 border_color=av_color,
+                bg_mode=av_bg_mode,
+                bg_color=av_bg_c1,
+                bg_color_2=av_bg_c2,
+                bg_image=av_bg_img,
             )
             if updated is not None:
                 self.avatar_gallery.update_tile(
@@ -2819,6 +3969,12 @@ class Launcher(QWidget):
                     global_border_color=self.color_input.text().strip() or "#5B7CFA",
                     global_border_mode=self.border_mode_combo.currentText(),
                     global_mode=self.mode_combo.currentText(),
+                    global_bg_mode=self.avatar_bg_mode_combo.currentText(),
+                    global_bg_color=self.avatar_bg_color_input.text().strip()
+                    or "#161A24",
+                    global_bg_color_2=self.avatar_bg_color_2_input.text().strip()
+                    or "#5B7CFA",
+                    global_bg_image=self._avatar_bg_image_path,
                 )
                 if hasattr(self, "preview_avatar_combo"):
                     idx = self.preview_avatar_combo.findData(updated["id"])
@@ -2891,7 +4047,7 @@ class Launcher(QWidget):
 
     def _on_multi_cam_toggled(self, state):
         if state:
-            QMessageBox.information(
+            ModernMessageDialog.information(
                 self,
                 "Modo Multi-Câmeras",
                 "O modo multi-câmeras consome mais memória e CPU conforme a quantidade "
@@ -2912,11 +4068,58 @@ class Launcher(QWidget):
             if av_border_mode == AVATAR_BORDER_MODE_SOLID
             else ""
         )
+        av_bg_mode = self._current_avatar_bg_mode()
+        av_bg_c1 = (
+            self.avatar_item_bg_color_input.text().strip()
+            if av_bg_mode in (AVATAR_BG_MODE_SOLID, AVATAR_BG_MODE_GRADIENT)
+            else ""
+        )
+        av_bg_c2 = (
+            self.avatar_item_bg_color_2_input.text().strip()
+            if av_bg_mode == AVATAR_BG_MODE_GRADIENT
+            else ""
+        )
+        av_bg_img = (
+            self._avatar_item_bg_image_path
+            if av_bg_mode == AVATAR_BG_MODE_IMAGE
+            else ""
+        )
         return {
             "border_color": border_color,
+            "border_color_2": self.color_2_input.text().strip() or "#A855F7",
+            "border_style": self.border_style_combo.currentText(),
+            "border_gradient_angle": self.gradient_angle_slider.value(),
             "border_mode": self.border_mode_combo.currentText(),
             "border_width": self.border_width_slider.value(),
             "show_border": self.check_show_border.isChecked(),
+            "audio_idle_color": self.audio_idle_color_input.text().strip()
+            or "#2d2d2d",
+            "audio_active_color": self.audio_active_color_input.text().strip()
+            or "#2ecc71",
+            "audio_glow": self.check_audio_glow.isChecked(),
+            "corner_radius": self.corner_radius_slider.value(),
+            "drop_shadow": self.check_drop_shadow.isChecked(),
+            "widget_opacity": self.widget_opacity_slider.value(),
+            "click_through_opacity": self.ct_opacity_slider.value(),
+            "show_mute_badge": self.check_show_mute_badge.isChecked(),
+            "avatar_bg_mode": self.avatar_bg_mode_combo.currentText(),
+            "avatar_bg_color": self.avatar_bg_color_input.text().strip() or "#161A24",
+            "avatar_bg_color_2": self.avatar_bg_color_2_input.text().strip()
+            or "#5B7CFA",
+            "avatar_bg_image": self._avatar_bg_image_path,
+            "video_brightness": self.brightness_slider.value(),
+            "video_contrast": self.contrast_slider.value(),
+            "video_saturation": self.saturation_slider.value(),
+            "video_filter": self.video_filter_combo.currentText(),
+            "virtual_bg_mode": self.vbg_mode_combo.currentText(),
+            "virtual_bg_engine": self.vbg_engine_combo.currentText(),
+            "virtual_bg_blur": self.vbg_blur_slider.value(),
+            "virtual_bg_color": self.vbg_color_input.text().strip() or "#161A24",
+            "virtual_bg_color_2": self.vbg_color_2_input.text().strip() or "#5B7CFA",
+            "virtual_bg_image": self._virtual_bg_image_path,
+            "virtual_bg_chroma_color": self.vbg_chroma_color_input.text().strip()
+            or "#00ff00",
+            "virtual_bg_chroma_tolerance": self.vbg_chroma_tol_slider.value(),
             "mirror_video": self.check_mirror.isChecked(),
             "avatar_path": self._current_avatar_path(),
             "selected_avatar_id": self._selected_avatar_id,
@@ -2931,6 +4134,10 @@ class Launcher(QWidget):
             "avatar_size": self._current_avatar_size(),
             "avatar_border_mode": av_border_mode,
             "avatar_border_color": av_border_color,
+            "avatar_item_bg_mode": av_bg_mode,
+            "avatar_item_bg_color": av_bg_c1,
+            "avatar_item_bg_color_2": av_bg_c2,
+            "avatar_item_bg_image": av_bg_img,
             "last_camera_name": self.cam_combo.currentText(),
             "last_mode": self.mode_combo.currentText(),
             "mic_device": mic_data if mic_data is not None else -1,
@@ -3008,6 +4215,10 @@ class Launcher(QWidget):
                 "avatar_size",
                 "avatar_border_mode",
                 "avatar_border_color",
+                "avatar_item_bg_mode",
+                "avatar_item_bg_color",
+                "avatar_item_bg_color_2",
+                "avatar_item_bg_image",
             ):
                 payload.pop(key, None)
         payload["target_cam_index"] = self.cam_combo.currentData()
@@ -3088,10 +4299,12 @@ class Launcher(QWidget):
         if self._get_effective_preview_border_mode() == AVATAR_BORDER_MODE_AUDIO:
             if self.check_mic_muted.isChecked():
                 return "#e74c3c"
+            active_col = self.audio_active_color_input.text().strip() or "#2ecc71"
+            idle_col = self.audio_idle_color_input.text().strip() or "#2d2d2d"
             return (
-                "#2ecc71"
+                active_col
                 if self._current_mic_level > self.mic_level_threshold
-                else "#2d2d2d"
+                else idle_col
             )
         if (
             self.btn_preview_avatar.isChecked()
@@ -3102,6 +4315,78 @@ class Launcher(QWidget):
             if av_color:
                 return av_color
         return self.color_input.text().strip() or "#5B7CFA"
+
+    def _get_effective_preview_border_style(self) -> str:
+        if self._get_effective_preview_border_mode() == AVATAR_BORDER_MODE_AUDIO:
+            return BORDER_STYLE_SOLID
+        return self.border_style_combo.currentText()
+
+    def _get_effective_preview_glow_color(self) -> str:
+        if (
+            self.check_audio_glow.isChecked()
+            and self._get_effective_preview_border_mode() == AVATAR_BORDER_MODE_AUDIO
+            and not self.check_mic_muted.isChecked()
+            and self._current_mic_level > self.mic_level_threshold
+        ):
+            return self.audio_active_color_input.text().strip() or "#2ecc71"
+        return ""
+
+    def _reserve_preview_effect_pad(self) -> bool:
+        return bool(
+            self.check_drop_shadow.isChecked()
+            or (
+                self.check_audio_glow.isChecked()
+                and self._get_effective_preview_border_mode()
+                == AVATAR_BORDER_MODE_AUDIO
+            )
+        )
+
+    def _get_effective_preview_avatar_bg(self) -> tuple[str, str, str, QPixmap | None, str]:
+        item_mode = self._current_avatar_bg_mode()
+        if item_mode in AVATAR_BG_GLOBAL_UI_OPTIONS:
+            bg_mode = item_mode
+            bg_c1 = (
+                self.avatar_item_bg_color_input.text().strip()
+                or self.avatar_bg_color_input.text().strip()
+                or "#161A24"
+            )
+            bg_c2 = (
+                self.avatar_item_bg_color_2_input.text().strip()
+                or self.avatar_bg_color_2_input.text().strip()
+                or "#5B7CFA"
+            )
+            bg_img = self._avatar_item_bg_image_path or self._avatar_bg_image_path
+        else:
+            bg_mode = self.avatar_bg_mode_combo.currentText()
+            bg_c1 = self.avatar_bg_color_input.text().strip() or "#161A24"
+            bg_c2 = self.avatar_bg_color_2_input.text().strip() or "#5B7CFA"
+            bg_img = self._avatar_bg_image_path
+
+        bg_pix = None
+        if bg_mode == AVATAR_BG_MODE_IMAGE and bg_img:
+            if bg_img != self._cached_bg_path:
+                self._cached_bg_path = bg_img
+                if os.path.isfile(bg_img):
+                    loaded = QPixmap(bg_img)
+                    self._cached_bg_pixmap = loaded if not loaded.isNull() else None
+                else:
+                    self._cached_bg_pixmap = None
+            bg_pix = self._cached_bg_pixmap
+        return bg_mode, bg_c1, bg_c2, bg_pix, (bg_img if bg_mode == AVATAR_BG_MODE_IMAGE else "")
+
+    def _apply_preview_opacity(self, pixmap: QPixmap) -> QPixmap:
+        pct = self.widget_opacity_slider.value()
+        if pct >= 100 or pixmap.isNull():
+            return pixmap
+        from PyQt6.QtGui import QPainter
+
+        out = QPixmap(pixmap.size())
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        p.setOpacity(max(0.15, min(1.0, pct / 100.0)))
+        p.drawPixmap(0, 0, pixmap)
+        p.end()
+        return out
 
     def _get_effective_preview_size(self) -> int:
         mode = self._get_effective_preview_mode()
@@ -3156,6 +4441,18 @@ class Launcher(QWidget):
             target_w=p_w,
             target_h=p_h,
             mirror=self.check_mirror.isChecked(),
+            brightness=self.brightness_slider.value(),
+            contrast=self.contrast_slider.value(),
+            saturation=self.saturation_slider.value(),
+            video_filter=self.video_filter_combo.currentText(),
+            vbg_mode=self.vbg_mode_combo.currentText(),
+            vbg_engine=self.vbg_engine_combo.currentText(),
+            vbg_blur=self.vbg_blur_slider.value(),
+            vbg_color=self.vbg_color_input.text().strip() or "#161A24",
+            vbg_color_2=self.vbg_color_2_input.text().strip() or "#5B7CFA",
+            vbg_image=self._virtual_bg_image_path,
+            vbg_chroma_color=self.vbg_chroma_color_input.text().strip() or "#00ff00",
+            vbg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
         )
 
     def stop_preview(self):
@@ -3188,6 +4485,19 @@ class Launcher(QWidget):
                 target_h=cam_h,
                 mirror=self.check_mirror.isChecked(),
                 fps=30,
+                brightness=self.brightness_slider.value(),
+                contrast=self.contrast_slider.value(),
+                saturation=self.saturation_slider.value(),
+                video_filter=self.video_filter_combo.currentText(),
+                vbg_mode=self.vbg_mode_combo.currentText(),
+                vbg_engine=self.vbg_engine_combo.currentText(),
+                vbg_blur=self.vbg_blur_slider.value(),
+                vbg_color=self.vbg_color_input.text().strip() or "#161A24",
+                vbg_color_2=self.vbg_color_2_input.text().strip() or "#5B7CFA",
+                vbg_image=self._virtual_bg_image_path,
+                vbg_chroma_color=self.vbg_chroma_color_input.text().strip()
+                or "#00ff00",
+                vbg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
             )
             self.preview_worker.frame_ready.connect(self._on_preview_frame_ready)
             self.preview_worker.status_changed.connect(self._on_preview_status_changed)
@@ -3232,9 +4542,20 @@ class Launcher(QWidget):
             border_color,
             border_width=border_width,
             show_border=show_border,
+            corner_radius=self.corner_radius_slider.value(),
+            border_style=self._get_effective_preview_border_style(),
+            border_color_2=self.color_2_input.text().strip() or "#A855F7",
+            border_gradient_angle=self.gradient_angle_slider.value(),
+            drop_shadow=self.check_drop_shadow.isChecked(),
+            glow_color=self._get_effective_preview_glow_color(),
+            reserve_effect_pad=self._reserve_preview_effect_pad(),
+            show_mute_badge=(
+                self.check_show_mute_badge.isChecked()
+                and self.check_mic_muted.isChecked()
+            ),
         )
         self.preview_label.setText("")
-        self.preview_label.setPixmap(pixmap)
+        self.preview_label.setPixmap(self._apply_preview_opacity(pixmap))
 
     def _redraw_preview_now(self):
         mode = self._get_effective_preview_mode()
@@ -3247,8 +4568,23 @@ class Launcher(QWidget):
         if use_avatar and self._cached_avatar_pixmap is not None:
             self._set_status_pill("● AVATAR", COLORS["accent"])
             border_color = self._get_effective_preview_border_color()
+            border_style = self._get_effective_preview_border_style()
+            border_color_2 = self.color_2_input.text().strip() or "#A855F7"
+            grad_angle = self.gradient_angle_slider.value()
             border_width = max(2.0, self.border_width_slider.value() * 0.75)
             show_border = self.check_show_border.isChecked()
+            corner_radius = self.corner_radius_slider.value()
+            drop_shadow = self.check_drop_shadow.isChecked()
+            glow_color = self._get_effective_preview_glow_color()
+            reserve_pad = self._reserve_preview_effect_pad()
+            mute_badge = (
+                self.check_show_mute_badge.isChecked()
+                and self.check_mic_muted.isChecked()
+            )
+            widget_op = self.widget_opacity_slider.value()
+            bg_mode, bg_c1, bg_c2, bg_pix, bg_img_key = (
+                self._get_effective_preview_avatar_bg()
+            )
             av_zoom = self.avatar_zoom_slider.value()
             av_pan_x = self.avatar_pan_x_slider.value()
             av_pan_y = self.avatar_pan_slider.value()
@@ -3264,8 +4600,21 @@ class Launcher(QWidget):
                 p_h,
                 mode,
                 border_color,
+                border_style,
+                border_color_2,
+                grad_angle,
                 border_width,
                 show_border,
+                corner_radius,
+                drop_shadow,
+                glow_color,
+                reserve_pad,
+                mute_badge,
+                widget_op,
+                bg_mode,
+                bg_c1,
+                bg_c2,
+                bg_img_key,
             )
             if (
                 render_key != self._cached_avatar_render_key
@@ -3280,7 +4629,7 @@ class Launcher(QWidget):
                     p_h,
                     mirror=av_mirror,
                 )
-                self._cached_avatar_rendered = VideoProcessor.create_masked_pixmap(
+                rendered = VideoProcessor.create_masked_pixmap(
                     qimage,
                     p_w,
                     p_h,
@@ -3288,7 +4637,20 @@ class Launcher(QWidget):
                     border_color,
                     border_width=border_width,
                     show_border=show_border,
+                    corner_radius=corner_radius,
+                    border_style=border_style,
+                    border_color_2=border_color_2,
+                    border_gradient_angle=grad_angle,
+                    drop_shadow=drop_shadow,
+                    glow_color=glow_color,
+                    reserve_effect_pad=reserve_pad,
+                    bg_mode=bg_mode,
+                    bg_color=bg_c1,
+                    bg_color_2=bg_c2,
+                    bg_pixmap=bg_pix,
+                    show_mute_badge=mute_badge,
                 )
+                self._cached_avatar_rendered = self._apply_preview_opacity(rendered)
                 self._cached_avatar_render_key = render_key
 
             self.preview_label.setText("")
@@ -3398,12 +4760,13 @@ class Launcher(QWidget):
     def closeEvent(self, event):
         self._stop_mic_preview()
         self.stop_preview()
-        self.save_current_launcher_settings()
-        self._save_launcher_position()
-        self.config_manager.save_now()
+        if not self._is_resetting:
+            self.save_current_launcher_settings()
+            self._save_launcher_position()
+            self.config_manager.save_now()
         minimize_to_tray = (
             self.check_minimize_to_tray.isChecked()
-            if self.tray_icon is not None
+            if (self.tray_icon is not None and not self._is_resetting)
             else False
         )
         if minimize_to_tray and self.active_pips:
@@ -3646,6 +5009,9 @@ class Launcher(QWidget):
             self.border_width_slider.setValue(bw)
             self.border_width_label.setText(f"{bw}px")
             self._load_cached_avatar(pip_obj.avatar_path)
+            pip_av_id = str(getattr(pip_obj, "avatar_id", "") or "").strip()
+            if pip_av_id:
+                self._selected_avatar_id = pip_av_id
             self.btn_preview_avatar.setChecked(pip_obj.use_avatar)
             self.check_use_avatar.setChecked(pip_obj.use_avatar)
             self.avatar_mode_combo.setCurrentText(
@@ -3754,6 +5120,22 @@ class Launcher(QWidget):
             if av_border_mode == AVATAR_BORDER_MODE_SOLID
             else ""
         )
+        av_bg_mode = self._current_avatar_bg_mode()
+        av_bg_c1 = (
+            self.avatar_item_bg_color_input.text().strip()
+            if av_bg_mode in (AVATAR_BG_MODE_SOLID, AVATAR_BG_MODE_GRADIENT)
+            else ""
+        )
+        av_bg_c2 = (
+            self.avatar_item_bg_color_2_input.text().strip()
+            if av_bg_mode == AVATAR_BG_MODE_GRADIENT
+            else ""
+        )
+        av_bg_img = (
+            self._avatar_item_bg_image_path
+            if av_bg_mode == AVATAR_BG_MODE_IMAGE
+            else ""
+        )
         self.pip = PipCameraWidget(
             size_val=size,
             cam_index=cam_idx,
@@ -3784,6 +5166,39 @@ class Launcher(QWidget):
             avatar_border_color=av_border_color,
             cam_name=cam_name,
             border_width=self.border_width_slider.value(),
+            border_style=self.border_style_combo.currentText(),
+            border_color_2=self.color_2_input.text().strip() or "#A855F7",
+            border_gradient_angle=self.gradient_angle_slider.value(),
+            audio_idle_color=self.audio_idle_color_input.text().strip() or "#2d2d2d",
+            audio_active_color=self.audio_active_color_input.text().strip()
+            or "#2ecc71",
+            audio_glow=self.check_audio_glow.isChecked(),
+            corner_radius=self.corner_radius_slider.value(),
+            drop_shadow=self.check_drop_shadow.isChecked(),
+            widget_opacity=self.widget_opacity_slider.value(),
+            click_through_opacity=self.ct_opacity_slider.value(),
+            show_mute_badge=self.check_show_mute_badge.isChecked(),
+            avatar_bg_mode=self.avatar_bg_mode_combo.currentText(),
+            avatar_bg_color=self.avatar_bg_color_input.text().strip() or "#161A24",
+            avatar_bg_color_2=self.avatar_bg_color_2_input.text().strip() or "#5B7CFA",
+            avatar_bg_image=self._avatar_bg_image_path,
+            avatar_item_bg_mode=av_bg_mode,
+            avatar_item_bg_color=av_bg_c1,
+            avatar_item_bg_color_2=av_bg_c2,
+            avatar_item_bg_image=av_bg_img,
+            video_brightness=self.brightness_slider.value(),
+            video_contrast=self.contrast_slider.value(),
+            video_saturation=self.saturation_slider.value(),
+            video_filter=self.video_filter_combo.currentText(),
+            virtual_bg_mode=self.vbg_mode_combo.currentText(),
+            virtual_bg_engine=self.vbg_engine_combo.currentText(),
+            virtual_bg_blur=self.vbg_blur_slider.value(),
+            virtual_bg_color=self.vbg_color_input.text().strip() or "#161A24",
+            virtual_bg_color_2=self.vbg_color_2_input.text().strip() or "#5B7CFA",
+            virtual_bg_image=self._virtual_bg_image_path,
+            virtual_bg_chroma_color=self.vbg_chroma_color_input.text().strip()
+            or "#00ff00",
+            virtual_bg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
             mirror_video=self.check_mirror.isChecked(),
             snap_to_edges=self.check_snap_edges.isChecked(),
             click_through=False,
@@ -3832,21 +5247,40 @@ class Launcher(QWidget):
     # Factory Reset
     # ==========================================
 
+    @staticmethod
+    def _restart_application() -> bool:
+        """Inicia uma nova instância desacoplada do aplicativo (dev ou executável PyInstaller)."""
+        import sys
+
+        if getattr(sys, "frozen", False):
+            program = sys.executable
+            args = list(sys.argv[1:])
+        else:
+            program = sys.executable
+            script = os.path.abspath(sys.argv[0]) if sys.argv else ""
+            args = [script, *sys.argv[1:]] if script else list(sys.argv[1:])
+        return bool(QProcess.startDetached(program, args, os.getcwd()))
+
     def confirm_reset_settings(self):
-        reply = QMessageBox.question(
+        reply = ModernMessageDialog.question(
             self,
             "Confirmar Reset",
             "Deseja realmente apagar todas as configurações e avatares?\n"
             "Isso não pode ser desfeito.\n"
-            "O programa será encerrado após a operação.",
+            "O aplicativo será reiniciado após a operação.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
+            confirm_text="Apagar e Reiniciar",
+            cancel_text="Cancelar",
+            destructive=True,
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.perform_reset()
 
     def perform_reset(self):
+        self._is_resetting = True
         try:
+            self._pos_save_timer.stop()
             self.stop_preview()
             self._stop_mic_preview()
 
@@ -3860,17 +5294,24 @@ class Launcher(QWidget):
                     pass
             self.active_pips.clear()
             SharedAudioManager.stop_all()
+            if hasattr(self, "hotkey_manager"):
+                self.hotkey_manager.cleanup()
+
+            # Fecha handlers de log antes de apagar BASE_DIR (evita WinError 32 em pipcam.log)
+            shutdown_logging()
 
             if os.path.exists(BASE_DIR):
                 shutil.rmtree(BASE_DIR)
-                logger.info("Diretório %s removido com sucesso.", BASE_DIR)
 
-            QMessageBox.information(
+            ModernMessageDialog.information(
                 self,
                 "Reset concluído",
-                "As configurações foram apagadas.\nO aplicativo será fechado.",
+                "As configurações foram apagadas.\nO aplicativo será reiniciado.",
+                confirm_text="Reiniciar",
             )
+            self._restart_application()
             self.close()
             QGuiApplication.quit()
         except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "Erro", f"Erro ao resetar: {e}")
+            self._is_resetting = False
+            ModernMessageDialog.critical(self, "Erro", f"Erro ao resetar: {e}")

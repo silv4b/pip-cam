@@ -110,8 +110,11 @@ def get_app_stylesheet() -> str:
         color: {c["text_primary"]};
     }}
 
-    QWidget#LauncherWindow, QDialog {{
+    QWidget#LauncherWindow, QDialog, QMessageBox {{
         background-color: {c["bg_canvas"]};
+    }}
+    QMessageBox QLabel {{
+        color: {c["text_primary"]};
     }}
 
     QFrame#TopDivider {{

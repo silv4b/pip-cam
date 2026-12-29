@@ -21,6 +21,9 @@ from PyQt6.QtWidgets import (
 )
 
 from classes.core.avatar_manager import (
+    AVATAR_BG_GLOBAL_UI_OPTIONS,
+    AVATAR_BG_MODE_IMAGE,
+    AVATAR_BG_MODE_TRANSPARENT,
     AVATAR_BORDER_MODE_AUDIO,
     AVATAR_BORDER_MODE_SOLID,
     VALID_AVATAR_EXTENSIONS,
@@ -60,6 +63,10 @@ class AvatarTileWidget(QFrame):
         global_border_color: str = "#5B7CFA",
         global_border_mode: str = "Cor Sólida",
         global_mode: str = "Círculo",
+        global_bg_mode: str = AVATAR_BG_MODE_TRANSPARENT,
+        global_bg_color: str = "#161A24",
+        global_bg_color_2: str = "#5B7CFA",
+        global_bg_image: str = "",
         parent=None,
     ):
         super().__init__(parent)
@@ -69,11 +76,17 @@ class AvatarTileWidget(QFrame):
         self._global_border_color = global_border_color
         self._global_border_mode = global_border_mode
         self._global_mode = global_mode
+        self._global_bg_mode = global_bg_mode
+        self._global_bg_color = global_bg_color
+        self._global_bg_color_2 = global_bg_color_2
+        self._global_bg_image = global_bg_image
         self._hover_progress = 0.0
         self._hovered = False
 
         self._source_path = ""
         self._source_pixmap: QPixmap | None = None
+        self._bg_image_path = ""
+        self._bg_pixmap: QPixmap | None = None
         self._thumb_pixmap: QPixmap | None = None
         self._thumb_logical_w: int = self.THUMB_SIZE
         self._thumb_logical_h: int = self.THUMB_SIZE
@@ -169,10 +182,42 @@ class AvatarTileWidget(QFrame):
             return self._global_mode
         return "Círculo"
 
+    def _effective_bg(self) -> tuple[str, str, str, str]:
+        item_mode = str(self._avatar_data.get("bg_mode", "") or "").strip()
+        if item_mode in AVATAR_BG_GLOBAL_UI_OPTIONS:
+            return (
+                item_mode,
+                str(self._avatar_data.get("bg_color", "") or self._global_bg_color),
+                str(self._avatar_data.get("bg_color_2", "") or self._global_bg_color_2),
+                str(self._avatar_data.get("bg_image", "") or self._global_bg_image),
+            )
+        return (
+            self._global_bg_mode,
+            self._global_bg_color,
+            self._global_bg_color_2,
+            self._global_bg_image,
+        )
+
+    def _ensure_bg_pixmap(self, bg_image: str) -> QPixmap | None:
+        if not bg_image:
+            self._bg_image_path = ""
+            self._bg_pixmap = None
+            return None
+        if bg_image == self._bg_image_path and self._bg_pixmap is not None:
+            return self._bg_pixmap
+        self._bg_image_path = bg_image
+        if os.path.isfile(bg_image):
+            pix = QPixmap(bg_image)
+            self._bg_pixmap = pix if not pix.isNull() else None
+        else:
+            self._bg_pixmap = None
+        return self._bg_pixmap
+
     def _rebuild_thumbnail(self):
         self._ensure_source_pixmap()
         ring_color, _ = self._effective_ring_color()
         shape_mode = self._effective_shape_mode()
+        bg_mode, bg_color, bg_color_2, bg_image = self._effective_bg()
         key = (
             self._source_path,
             self._avatar_data.get("zoom", 100),
@@ -181,6 +226,10 @@ class AvatarTileWidget(QFrame):
             bool(self._avatar_data.get("mirror", False)),
             shape_mode,
             ring_color,
+            bg_mode,
+            bg_color,
+            bg_color_2,
+            bg_image,
         )
         if key == self._thumb_cache_key and self._thumb_pixmap is not None:
             return
@@ -206,6 +255,9 @@ class AvatarTileWidget(QFrame):
             render_h,
             mirror=bool(self._avatar_data.get("mirror", False)),
         )
+        bg_pix = (
+            self._ensure_bg_pixmap(bg_image) if bg_mode == AVATAR_BG_MODE_IMAGE else None
+        )
         pix = VideoProcessor.create_masked_pixmap(
             qimg,
             render_w,
@@ -214,6 +266,10 @@ class AvatarTileWidget(QFrame):
             ring_color,
             border_width=5.0,
             show_border=True,
+            bg_mode=bg_mode,
+            bg_color=bg_color,
+            bg_color_2=bg_color_2,
+            bg_pixmap=bg_pix,
         )
         pix.setDevicePixelRatio(2.0)
         self._thumb_pixmap = pix
@@ -226,6 +282,10 @@ class AvatarTileWidget(QFrame):
         global_border_color: str | None = None,
         global_border_mode: str | None = None,
         global_mode: str | None = None,
+        global_bg_mode: str | None = None,
+        global_bg_color: str | None = None,
+        global_bg_color_2: str | None = None,
+        global_bg_image: str | None = None,
     ):
         self._avatar_data = dict(avatar_data)
         if is_selected is not None:
@@ -236,6 +296,14 @@ class AvatarTileWidget(QFrame):
             self._global_border_mode = global_border_mode
         if global_mode is not None:
             self._global_mode = global_mode
+        if global_bg_mode is not None:
+            self._global_bg_mode = global_bg_mode
+        if global_bg_color is not None:
+            self._global_bg_color = global_bg_color
+        if global_bg_color_2 is not None:
+            self._global_bg_color_2 = global_bg_color_2
+        if global_bg_image is not None:
+            self._global_bg_image = global_bg_image
 
         name = self._avatar_data.get("name", "Avatar")
         self.setToolTip(name)
@@ -432,6 +500,10 @@ class AvatarGalleryWidget(QWidget):
         self._global_border_color: str = "#5B7CFA"
         self._global_border_mode: str = "Cor Sólida"
         self._global_mode: str = "Círculo"
+        self._global_bg_mode: str = AVATAR_BG_MODE_TRANSPARENT
+        self._global_bg_color: str = "#161A24"
+        self._global_bg_color_2: str = "#5B7CFA"
+        self._global_bg_image: str = ""
         self._tiles: dict[str, AvatarTileWidget] = {}
         self._ordered_tiles: list[AvatarTileWidget] = []
         self._current_cols: int = 3
@@ -485,12 +557,20 @@ class AvatarGalleryWidget(QWidget):
         global_border_color: str = "#5B7CFA",
         global_border_mode: str = "Cor Sólida",
         global_mode: str = "Círculo",
+        global_bg_mode: str = AVATAR_BG_MODE_TRANSPARENT,
+        global_bg_color: str = "#161A24",
+        global_bg_color_2: str = "#5B7CFA",
+        global_bg_image: str = "",
     ):
         self._avatars = [dict(a) for a in avatars]
         self._selected_id = selected_id or ""
         self._global_border_color = global_border_color
         self._global_border_mode = global_border_mode
         self._global_mode = global_mode
+        self._global_bg_mode = global_bg_mode
+        self._global_bg_color = global_bg_color
+        self._global_bg_color_2 = global_bg_color_2
+        self._global_bg_image = global_bg_image
 
         if not self._avatars:
             for tile in self._ordered_tiles:
@@ -525,6 +605,10 @@ class AvatarGalleryWidget(QWidget):
                     global_border_color=global_border_color,
                     global_border_mode=global_border_mode,
                     global_mode=global_mode,
+                    global_bg_mode=global_bg_mode,
+                    global_bg_color=global_bg_color,
+                    global_bg_color_2=global_bg_color_2,
+                    global_bg_image=global_bg_image,
                     parent=self._grid_container,
                 )
                 tile.selected.connect(self.avatar_selected.emit)
@@ -537,6 +621,10 @@ class AvatarGalleryWidget(QWidget):
                     global_border_color=global_border_color,
                     global_border_mode=global_border_mode,
                     global_mode=global_mode,
+                    global_bg_mode=global_bg_mode,
+                    global_bg_color=global_bg_color,
+                    global_bg_color_2=global_bg_color_2,
+                    global_bg_image=global_bg_image,
                 )
             ordered.append(tile)
 
@@ -550,6 +638,10 @@ class AvatarGalleryWidget(QWidget):
         global_border_color: str | None = None,
         global_border_mode: str | None = None,
         global_mode: str | None = None,
+        global_bg_mode: str | None = None,
+        global_bg_color: str | None = None,
+        global_bg_color_2: str | None = None,
+        global_bg_image: str | None = None,
     ):
         """Atualiza apenas o tile modificado sem reconstruir a grade inteira."""
         av_id = avatar.get("id", "")
@@ -560,6 +652,10 @@ class AvatarGalleryWidget(QWidget):
                 global_border_color=global_border_color,
                 global_border_mode=global_border_mode,
                 global_mode=global_mode,
+                global_bg_mode=global_bg_mode,
+                global_bg_color=global_bg_color,
+                global_bg_color_2=global_bg_color_2,
+                global_bg_image=global_bg_image,
             )
 
     def refresh_global_border(
@@ -567,18 +663,35 @@ class AvatarGalleryWidget(QWidget):
         global_border_color: str,
         global_border_mode: str,
         global_mode: str | None = None,
+        *,
+        global_bg_mode: str | None = None,
+        global_bg_color: str | None = None,
+        global_bg_color_2: str | None = None,
+        global_bg_image: str | None = None,
     ):
-        """Atualiza o anel visual e o shape dos tiles que herdam aparência/formato globais."""
+        """Atualiza o anel visual, fundo e shape dos tiles que herdam aparência/formato globais."""
         self._global_border_color = global_border_color
         self._global_border_mode = global_border_mode
         if global_mode is not None:
             self._global_mode = global_mode
+        if global_bg_mode is not None:
+            self._global_bg_mode = global_bg_mode
+        if global_bg_color is not None:
+            self._global_bg_color = global_bg_color
+        if global_bg_color_2 is not None:
+            self._global_bg_color_2 = global_bg_color_2
+        if global_bg_image is not None:
+            self._global_bg_image = global_bg_image
         for tile in self._ordered_tiles:
             tile.update_avatar(
                 tile._avatar_data,
                 global_border_color=global_border_color,
                 global_border_mode=global_border_mode,
                 global_mode=self._global_mode,
+                global_bg_mode=self._global_bg_mode,
+                global_bg_color=self._global_bg_color,
+                global_bg_color_2=self._global_bg_color_2,
+                global_bg_image=self._global_bg_image,
             )
 
     def tile_count(self) -> int:

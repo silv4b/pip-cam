@@ -30,6 +30,7 @@ else:
 
 CONFIG_FILE = os.path.join(BASE_DIR, "pip_config.json")
 AVATAR_DIR = os.path.join(BASE_DIR, "avatars")
+BACKGROUND_DIR = os.path.join(BASE_DIR, "backgrounds")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 
 
@@ -130,9 +131,36 @@ DEFAULT_HOTKEYS = {
 
 DEFAULT_CONFIGS = {
     "border_color": "#4d6fc4",
+    "border_color_2": "#A855F7",
+    "border_style": "Sólida",
+    "border_gradient_angle": 45,
     "border_mode": "Cor Sólida",
     "border_width": 6,
     "show_border": True,
+    "audio_idle_color": "#2d2d2d",
+    "audio_active_color": "#2ecc71",
+    "audio_glow": True,
+    "corner_radius": 25,
+    "drop_shadow": False,
+    "widget_opacity": 100,
+    "click_through_opacity": 65,
+    "show_mute_badge": True,
+    "avatar_bg_mode": "Transparente",
+    "avatar_bg_color": "#161A24",
+    "avatar_bg_color_2": "#5B7CFA",
+    "avatar_bg_image": "",
+    "video_brightness": 0,
+    "video_contrast": 100,
+    "video_saturation": 100,
+    "video_filter": "Natural",
+    "virtual_bg_mode": "Nenhum",
+    "virtual_bg_engine": "IA (Automático)",
+    "virtual_bg_blur": 21,
+    "virtual_bg_color": "#161A24",
+    "virtual_bg_color_2": "#5B7CFA",
+    "virtual_bg_image": "",
+    "virtual_bg_chroma_color": "#00ff00",
+    "virtual_bg_chroma_tolerance": 45,
     "mirror_video": True,
     "last_mode": "Círculo",
     "last_camera_name": "",
@@ -146,6 +174,10 @@ DEFAULT_CONFIGS = {
     "avatar_size": 300,
     "avatar_border_mode": "",
     "avatar_border_color": "",
+    "avatar_item_bg_mode": "",
+    "avatar_item_bg_color": "",
+    "avatar_item_bg_color_2": "",
+    "avatar_item_bg_image": "",
     "avatars": [],
     "selected_avatar_id": "",
     "sync_avatar_to_active_widget": True,

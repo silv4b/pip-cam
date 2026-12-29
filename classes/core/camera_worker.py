@@ -4,8 +4,13 @@ import time
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage
 
+from classes.core.background_processor import (
+    VBG_ENGINE_AI,
+    VBG_MODE_NONE,
+    VirtualBackgroundProcessor,
+)
 from classes.core.device_manager import DeviceManager
-from classes.core.video_processor import process_frame
+from classes.core.video_processor import VIDEO_FILTER_NATURAL, process_frame
 from utils.logger import get_logger
 
 logger = get_logger("camera_worker")
@@ -32,6 +37,18 @@ class CameraWorker(QThread):
         target_h: int = 300,
         mirror: bool = True,
         fps: int = 30,
+        brightness: int = 0,
+        contrast: int = 100,
+        saturation: int = 100,
+        video_filter: str = VIDEO_FILTER_NATURAL,
+        vbg_mode: str = VBG_MODE_NONE,
+        vbg_engine: str = VBG_ENGINE_AI,
+        vbg_blur: int = 21,
+        vbg_color: str = "#161A24",
+        vbg_color_2: str = "#5B7CFA",
+        vbg_image: str = "",
+        vbg_chroma_color: str = "#00ff00",
+        vbg_chroma_tolerance: int = 45,
         parent=None,
     ):
         super().__init__(parent)
@@ -46,6 +63,19 @@ class CameraWorker(QThread):
         self._target_w = target_w
         self._target_h = target_h
         self._mirror = mirror
+        self._brightness = int(brightness)
+        self._contrast = int(contrast)
+        self._saturation = int(saturation)
+        self._video_filter = str(video_filter or VIDEO_FILTER_NATURAL)
+        self._vbg_mode = str(vbg_mode or VBG_MODE_NONE)
+        self._vbg_engine = str(vbg_engine or VBG_ENGINE_AI)
+        self._vbg_blur = int(vbg_blur)
+        self._vbg_color = str(vbg_color or "#161A24")
+        self._vbg_color_2 = str(vbg_color_2 or "#5B7CFA")
+        self._vbg_image = str(vbg_image or "")
+        self._vbg_chroma_color = str(vbg_chroma_color or "#00ff00")
+        self._vbg_chroma_tolerance = int(vbg_chroma_tolerance)
+        self._bg_processor = VirtualBackgroundProcessor()
         self._fps = max(5, min(60, int(fps)))
         self._paused = False
         self._release_on_pause = False
@@ -64,6 +94,18 @@ class CameraWorker(QThread):
         target_w: int | None = None,
         target_h: int | None = None,
         mirror: bool | None = None,
+        brightness: int | None = None,
+        contrast: int | None = None,
+        saturation: int | None = None,
+        video_filter: str | None = None,
+        vbg_mode: str | None = None,
+        vbg_engine: str | None = None,
+        vbg_blur: int | None = None,
+        vbg_color: str | None = None,
+        vbg_color_2: str | None = None,
+        vbg_image: str | None = None,
+        vbg_chroma_color: str | None = None,
+        vbg_chroma_tolerance: int | None = None,
     ):
         """Atualiza parâmetros de recorte/renderização de forma thread-safe."""
         with self._lock:
@@ -79,6 +121,30 @@ class CameraWorker(QThread):
                 self._target_h = max(1, int(target_h))
             if mirror is not None:
                 self._mirror = bool(mirror)
+            if brightness is not None:
+                self._brightness = int(brightness)
+            if contrast is not None:
+                self._contrast = int(contrast)
+            if saturation is not None:
+                self._saturation = int(saturation)
+            if video_filter is not None:
+                self._video_filter = str(video_filter)
+            if vbg_mode is not None:
+                self._vbg_mode = str(vbg_mode)
+            if vbg_engine is not None:
+                self._vbg_engine = str(vbg_engine)
+            if vbg_blur is not None:
+                self._vbg_blur = int(vbg_blur)
+            if vbg_color is not None:
+                self._vbg_color = str(vbg_color)
+            if vbg_color_2 is not None:
+                self._vbg_color_2 = str(vbg_color_2)
+            if vbg_image is not None:
+                self._vbg_image = str(vbg_image)
+            if vbg_chroma_color is not None:
+                self._vbg_chroma_color = str(vbg_chroma_color)
+            if vbg_chroma_tolerance is not None:
+                self._vbg_chroma_tolerance = int(vbg_chroma_tolerance)
 
     def switch_camera(self, new_cam_index: int):
         """Solicita troca segura de câmera dentro da thread do worker."""
@@ -174,6 +240,18 @@ class CameraWorker(QThread):
                     target_w = self._target_w
                     target_h = self._target_h
                     mirror = self._mirror
+                    brightness = self._brightness
+                    contrast = self._contrast
+                    saturation = self._saturation
+                    video_filter = self._video_filter
+                    vbg_mode = self._vbg_mode
+                    vbg_engine = self._vbg_engine
+                    vbg_blur = self._vbg_blur
+                    vbg_color = self._vbg_color
+                    vbg_color_2 = self._vbg_color_2
+                    vbg_image = self._vbg_image
+                    vbg_chroma_color = self._vbg_chroma_color
+                    vbg_chroma_tolerance = self._vbg_chroma_tolerance
 
                 # Troca de câmera solicitada
                 if pending_idx is not None:
@@ -293,6 +371,19 @@ class CameraWorker(QThread):
                         target_w,
                         target_h,
                         mirror=mirror,
+                        brightness=brightness,
+                        contrast=contrast,
+                        saturation=saturation,
+                        video_filter=video_filter,
+                        bg_processor=self._bg_processor,
+                        vbg_mode=vbg_mode,
+                        vbg_engine=vbg_engine,
+                        vbg_blur=vbg_blur,
+                        vbg_color=vbg_color,
+                        vbg_color_2=vbg_color_2,
+                        vbg_image=vbg_image,
+                        vbg_chroma_color=vbg_chroma_color,
+                        vbg_chroma_tolerance=vbg_chroma_tolerance,
                     )
                     if qimage is not None and not self._stop_event.is_set():
                         self._ui_pending = True

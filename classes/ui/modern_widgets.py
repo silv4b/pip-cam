@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -18,11 +20,13 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -37,7 +41,12 @@ from PyQt6.QtWidgets import (
 from classes.core.video_processor import blend_pixmaps
 from classes.ui.floating_toolbar import FloatingToolbar
 from classes.ui.icons import get_icon, get_svg_pixmap
-from classes.ui.theme import COLORS, PRESET_BORDER_COLORS, get_app_stylesheet
+from classes.ui.theme import (
+    COLORS,
+    PRESET_BORDER_COLORS,
+    apply_windows_dark_titlebar,
+    get_app_stylesheet,
+)
 
 
 def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
@@ -534,7 +543,8 @@ class ToggleSwitch(QCheckBox):
 
     def setChecked(self, checked: bool):
         super().setChecked(checked)
-        if not self.isVisible():
+        if not self.isVisible() or self.signalsBlocked():
+            self._anim.stop()
             self._knob_pos = 1.0 if checked else 0.0
             self.update()
 
@@ -1291,7 +1301,22 @@ class ModernComboBox(QComboBox):
             container.installEventFilter(self)
             self._configured_popup = container
 
+    def clear(self):
+        popup = self._get_popup_container()
+        if popup is not None and popup.isVisible():
+            if self._popup_anim is not None:
+                self._popup_anim.stop()
+                self._popup_anim = None
+            self._finish_hide_popup()
+        super().clear()
+
     def showPopup(self):
+        if self._hiding_popup:
+            if self._popup_anim is not None:
+                self._popup_anim.stop()
+                self._popup_anim = None
+            self._finish_hide_popup()
+
         self._hiding_popup = False
         self._allow_instant_hide = False
         if self._popup_anim is not None:
@@ -1538,6 +1563,7 @@ class LivePreviewWidget(QWidget):
 
         self._hide_toolbar = False
         self._has_pixmap = False
+        self._pointer_over_content = False
         self._content_w = width
         self._content_h = height
         self._mode = "Círculo"
@@ -1551,6 +1577,9 @@ class LivePreviewWidget(QWidget):
         self.video_label = QLabel(self)
         self.video_label.setGeometry(0, 0, width, height)
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
         self.video_label.setStyleSheet(
             "background: transparent; border: none; color: #94A3B8; font-size: 12px;"
         )
@@ -1645,16 +1674,19 @@ class LivePreviewWidget(QWidget):
         self.video_label.setText(text)
         if text:
             self._has_pixmap = False
+            self._pointer_over_content = False
             self.toolbar.hide()
 
     def clear(self):
         self.video_label.clear()
         self._has_pixmap = False
+        self._pointer_over_content = False
         self.toolbar.hide()
 
     def set_hide_toolbar(self, hidden: bool):
         self._hide_toolbar = bool(hidden)
         if self._hide_toolbar:
+            self._pointer_over_content = False
             self.toolbar.hide()
 
     def sync_toolbar_states(
@@ -1681,12 +1713,44 @@ class LivePreviewWidget(QWidget):
                 self._last_toolbar_hotkeys = hk_key
                 self.toolbar.update_tooltips(hotkeys)
 
+    def _is_point_over_live_widget(self, pos: QPointF) -> bool:
+        """Retorna True somente quando o cursor está sobre o widget renderizado (e não na área vazia do palco)."""
+        if not self._has_pixmap or self._content_w <= 0 or self._content_h <= 0:
+            return False
+        if self.toolbar.isVisible() and self.toolbar.geometry().contains(pos.toPoint()):
+            return True
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        rx = self._content_w / 2.0
+        ry = self._content_h / 2.0
+        dx = pos.x() - cx
+        dy = pos.y() - cy
+        if self._mode == "Círculo":
+            return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0
+        return abs(dx) <= rx and abs(dy) <= ry
+
+    def _update_toolbar_hover(self, over_content: bool):
+        should_show = bool(over_content and not self._hide_toolbar and self._has_pixmap)
+        if should_show:
+            if not self._pointer_over_content or not self.toolbar.isVisible():
+                self._pointer_over_content = True
+                self.toolbar.fade_in()
+        else:
+            if self._pointer_over_content or self.toolbar.isVisible():
+                self._pointer_over_content = False
+                self.toolbar.fade_out()
+
     def enterEvent(self, event):
-        if not self._hide_toolbar and self._has_pixmap:
-            self.toolbar.fade_in()
+        if event is not None and hasattr(event, "position"):
+            self._update_toolbar_hover(self._is_point_over_live_widget(event.position()))
         super().enterEvent(event)
 
+    def mouseMoveEvent(self, event):
+        self._update_toolbar_hover(self._is_point_over_live_widget(event.position()))
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
+        self._pointer_over_content = False
         self.toolbar.fade_out()
         super().leaveEvent(event)
 
@@ -1701,3 +1765,209 @@ class LivePreviewWidget(QWidget):
         else:
             self.wheel_resize.emit(step * 20)
         event.accept()
+
+
+class ModernMessageDialog(QDialog):
+    """
+    Diálogo de aviso/confirmação alinhado ao design Studio Dark do PiP Cam:
+    - Barra de título escura nativa no Windows 10/11
+    - Card elevado com badge circular de ícone vetorial SVG (info, warning, error, question)
+    - Botões HoverAnimatedButton com destaque semântico (accent ou danger em ações destrutivas)
+    - API estática compatível com QMessageBox (information, warning, critical, question)
+    """
+
+    _VARIANTS: ClassVar[dict[str, tuple[str, str, str]]] = {
+        "info": ("info", COLORS["accent"], "rgba(91, 124, 250, 0.16)"),
+        "warning": ("alert-triangle", COLORS["warning"], "rgba(245, 158, 11, 0.16)"),
+        "error": ("alert-triangle", COLORS["danger"], "rgba(239, 68, 68, 0.16)"),
+        "question": ("help-circle", COLORS["accent"], "rgba(91, 124, 250, 0.16)"),
+        "danger_question": ("trash", COLORS["danger"], "rgba(239, 68, 68, 0.16)"),
+    }
+
+    def __init__(
+        self,
+        title: str,
+        text: str,
+        *,
+        variant: str = "info",
+        confirm_text: str = "Entendi",
+        cancel_text: str | None = None,
+        destructive: bool = False,
+        default_cancel: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setStyleSheet(get_app_stylesheet())
+        self.setModal(True)
+        self.setMinimumWidth(390)
+        self.setMaximumWidth(480)
+        self._fade_anim: QPropertyAnimation | None = None
+
+        effective_variant = (
+            "danger_question" if (variant == "question" and destructive) else variant
+        )
+        icon_name, icon_color, badge_bg = self._VARIANTS.get(
+            effective_variant, self._VARIANTS["info"]
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(14)
+
+        card = QFrame()
+        card.setObjectName("SettingsCard")
+        card_layout = QHBoxLayout(card)
+        card_layout.setContentsMargins(16, 16, 16, 16)
+        card_layout.setSpacing(14)
+
+        icon_badge = QLabel()
+        icon_badge.setFixedSize(40, 40)
+        icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_badge.setPixmap(get_svg_pixmap(icon_name, color=icon_color, size=20))
+        icon_badge.setStyleSheet(
+            f"background-color: {badge_bg}; border-radius: 20px; border: none;"
+        )
+        card_layout.addWidget(icon_badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(6)
+
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet(
+            f"font-size: 15px; font-weight: 700; color: {COLORS['text_primary']};"
+        )
+        title_lbl.setWordWrap(True)
+
+        body_lbl = QLabel(text)
+        body_lbl.setStyleSheet(
+            f"font-size: 13px; color: {COLORS['text_secondary']};"
+        )
+        body_lbl.setWordWrap(True)
+        body_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        text_col.addWidget(title_lbl)
+        text_col.addWidget(body_lbl)
+        card_layout.addLayout(text_col, 1)
+        root.addWidget(card)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(8)
+        footer.addStretch()
+
+        self.btn_cancel: HoverAnimatedButton | None = None
+        if cancel_text is not None:
+            self.btn_cancel = HoverAnimatedButton(
+                cancel_text,
+                bg=COLORS["bg_input"],
+                hover_bg=COLORS["bg_input_hover"],
+                pressed_bg="#1B202E",
+                border="#2A3042",
+                hover_border="#424D6B",
+                text_color=COLORS["text_primary"],
+                hover_text_color="#FFFFFF",
+                radius=8,
+            )
+            self.btn_cancel.setFixedHeight(34)
+            self.btn_cancel.setMinimumWidth(92)
+            self.btn_cancel.clicked.connect(self.reject)
+            footer.addWidget(self.btn_cancel)
+
+        is_danger_btn = destructive or variant == "error"
+        self.btn_confirm = HoverAnimatedButton(
+            confirm_text,
+            bg=COLORS["danger"] if is_danger_btn else COLORS["accent"],
+            hover_bg=COLORS["danger_hover"] if is_danger_btn else COLORS["accent_hover"],
+            pressed_bg="#B91C1C" if is_danger_btn else COLORS["accent_pressed"],
+            border="#00000000",
+            hover_border="#00000000",
+            text_color="#FFFFFF",
+            hover_text_color="#FFFFFF",
+            radius=8,
+        )
+        self.btn_confirm.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self.btn_confirm.setFixedHeight(34)
+        self.btn_confirm.setMinimumWidth(98)
+        self.btn_confirm.clicked.connect(self.accept)
+        footer.addWidget(self.btn_confirm)
+
+        if default_cancel and self.btn_cancel is not None:
+            self.btn_cancel.setDefault(True)
+            self.btn_cancel.setFocus()
+        else:
+            self.btn_confirm.setDefault(True)
+
+        root.addLayout(footer)
+        apply_windows_dark_titlebar(self)
+
+    def showEvent(self, event):
+        self.setWindowOpacity(0.0)
+        super().showEvent(event)
+        apply_windows_dark_titlebar(self)
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(120)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim = anim
+        anim.start()
+
+    @classmethod
+    def information(
+        cls, parent, title: str, text: str, *, confirm_text: str = "Entendi"
+    ) -> QMessageBox.StandardButton:
+        dlg = cls(title, text, variant="info", confirm_text=confirm_text, parent=parent)
+        dlg.exec()
+        return QMessageBox.StandardButton.Ok
+
+    @classmethod
+    def warning(
+        cls, parent, title: str, text: str, *, confirm_text: str = "Entendi"
+    ) -> QMessageBox.StandardButton:
+        dlg = cls(
+            title, text, variant="warning", confirm_text=confirm_text, parent=parent
+        )
+        dlg.exec()
+        return QMessageBox.StandardButton.Ok
+
+    @classmethod
+    def critical(
+        cls, parent, title: str, text: str, *, confirm_text: str = "Fechar"
+    ) -> QMessageBox.StandardButton:
+        dlg = cls(
+            title, text, variant="error", confirm_text=confirm_text, parent=parent
+        )
+        dlg.exec()
+        return QMessageBox.StandardButton.Ok
+
+    @classmethod
+    def question(
+        cls,
+        parent,
+        title: str,
+        text: str,
+        buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        default_button=QMessageBox.StandardButton.No,
+        *,
+        confirm_text: str = "Confirmar",
+        cancel_text: str = "Cancelar",
+        destructive: bool = False,
+    ) -> QMessageBox.StandardButton:
+        del buttons
+        dlg = cls(
+            title,
+            text,
+            variant="question",
+            confirm_text=confirm_text,
+            cancel_text=cancel_text,
+            destructive=destructive,
+            default_cancel=(default_button == QMessageBox.StandardButton.No),
+            parent=parent,
+        )
+        return (
+            QMessageBox.StandardButton.Yes
+            if dlg.exec() == QDialog.DialogCode.Accepted
+            else QMessageBox.StandardButton.No
+        )

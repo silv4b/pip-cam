@@ -3,16 +3,20 @@ from functools import lru_cache
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (
+    QBrush,
     QColor,
     QImage,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QTransform,
 )
+
+from classes.ui.icons import get_svg_pixmap
 
 SUPPORTED_MODES = [
     "Círculo",
@@ -21,6 +25,75 @@ SUPPORTED_MODES = [
     "16:9 (Widescreen)",
     "9:16 (Vertical)",
 ]
+
+BORDER_STYLE_SOLID = "Sólida"
+BORDER_STYLE_GRADIENT = "Gradiente"
+BORDER_STYLES = [
+    BORDER_STYLE_SOLID,
+    BORDER_STYLE_GRADIENT,
+]
+
+VIDEO_FILTER_NATURAL = "Natural"
+VIDEO_FILTER_BW = "Preto e Branco"
+VIDEO_FILTER_WARM = "Quente"
+VIDEO_FILTER_COOL = "Frio"
+VIDEO_FILTER_VIGNETTE = "Vinheta"
+VIDEO_FILTERS = [
+    VIDEO_FILTER_NATURAL,
+    VIDEO_FILTER_BW,
+    VIDEO_FILTER_WARM,
+    VIDEO_FILTER_COOL,
+    VIDEO_FILTER_VIGNETTE,
+]
+
+APPEARANCE_PRESETS: dict[str, dict] = {
+    "Reunião": {
+        "border_mode": "Cor Sólida",
+        "show_border": False,
+        "border_style": BORDER_STYLE_SOLID,
+        "corner_radius": 16,
+        "drop_shadow": True,
+        "widget_opacity": 100,
+        "show_mute_badge": True,
+    },
+    "Streamer": {
+        "border_mode": "Cor Sólida",
+        "show_border": True,
+        "border_style": BORDER_STYLE_GRADIENT,
+        "border_color": "#5B7CFA",
+        "border_color_2": "#EC4899",
+        "border_gradient_angle": 45,
+        "border_width": 6,
+        "corner_radius": 22,
+        "drop_shadow": True,
+        "widget_opacity": 100,
+        "show_mute_badge": True,
+    },
+    "Discord": {
+        "border_mode": "Sinalizador de Áudio",
+        "show_border": True,
+        "border_style": BORDER_STYLE_SOLID,
+        "audio_idle_color": "#2d2d2d",
+        "audio_active_color": "#2ecc71",
+        "audio_glow": True,
+        "border_width": 6,
+        "corner_radius": 25,
+        "drop_shadow": True,
+        "widget_opacity": 100,
+        "show_mute_badge": True,
+    },
+    "Minimalista": {
+        "border_mode": "Cor Sólida",
+        "show_border": True,
+        "border_style": BORDER_STYLE_SOLID,
+        "border_color": "#F8FAFC",
+        "border_width": 3,
+        "corner_radius": 14,
+        "drop_shadow": False,
+        "widget_opacity": 95,
+        "show_mute_badge": False,
+    },
+}
 
 
 def compute_dimensions(base_width: int, mode: str) -> tuple[int, int]:
@@ -91,9 +164,13 @@ def compute_preview_dimensions(
     return w, h
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=128)
 def _get_mask_path(
-    target_w: int, target_h: int, mode: str, clip_margin: float
+    target_w: int,
+    target_h: int,
+    mode: str,
+    clip_margin: float,
+    corner_radius: int | None = None,
 ) -> QPainterPath:
     """
     Retorna um QPainterPath cacheado para a máscara geométrica,
@@ -106,12 +183,176 @@ def _get_mask_path(
     if mode == "Círculo":
         path.addEllipse(clip_margin, clip_margin, draw_w, draw_h)
     else:
-        radius = min(25.0, min(draw_w, draw_h) / 6.0)
-        path.addRoundedRect(clip_margin, clip_margin, draw_w, draw_h, radius, radius)
+        max_r = min(draw_w, draw_h) / 2.0
+        if corner_radius is None:
+            radius = min(25.0, min(draw_w, draw_h) / 6.0)
+        else:
+            radius = max(0.0, min(float(corner_radius), max_r))
+        if radius <= 0.0:
+            path.addRect(clip_margin, clip_margin, draw_w, draw_h)
+        else:
+            path.addRoundedRect(clip_margin, clip_margin, draw_w, draw_h, radius, radius)
     return path
 
 
-def process_frame(frame, zoom, pan_x, pan_y, target_w, target_h, mirror=True):
+def _build_linear_gradient(
+    width: float,
+    height: float,
+    color1: str,
+    color2: str,
+    angle_deg: float = 45.0,
+) -> QLinearGradient:
+    """Cria um QLinearGradient orientado por ângulo (em graus) cobrindo (width x height)."""
+    c1 = QColor(color1)
+    if not c1.isValid():
+        c1 = QColor("#5B7CFA")
+    c2 = QColor(color2)
+    if not c2.isValid():
+        c2 = QColor("#A855F7")
+
+    rad = math.radians(float(angle_deg) % 360.0)
+    cx, cy = width / 2.0, height / 2.0
+    dx = math.cos(rad) * cx
+    dy = math.sin(rad) * cy
+    grad = QLinearGradient(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
+    grad.setColorAt(0.0, c1)
+    grad.setColorAt(1.0, c2)
+    return grad
+
+
+def _draw_mute_badge(
+    painter: QPainter,
+    target_w: int,
+    target_h: int,
+    mode: str,
+    margin: float,
+) -> None:
+    """Desenha um badge circular discreto de microfone mudo no canto inferior direito."""
+    draw_w = max(1.0, target_w - 2 * margin)
+    draw_h = max(1.0, target_h - 2 * margin)
+    min_dim = min(draw_w, draw_h)
+    badge_d = max(20, min(34, round(min_dim * 0.14)))
+    radius = badge_d / 2.0
+
+    if mode == "Círculo":
+        cx = margin + draw_w / 2.0 + (draw_w / 2.0 - radius * 0.75) * 0.7071
+        cy = margin + draw_h / 2.0 + (draw_h / 2.0 - radius * 0.75) * 0.7071
+    else:
+        inset = max(6.0, min(14.0, min_dim * 0.05))
+        cx = margin + draw_w - inset - radius
+        cy = margin + draw_h - inset - radius
+
+    cx = max(radius + 2.0, min(target_w - radius - 2.0, cx))
+    cy = max(radius + 2.0, min(target_h - radius - 2.0, cy))
+
+    painter.save()
+    painter.setPen(QPen(QColor(15, 17, 23, 225), 2.0))
+    painter.setBrush(QColor("#EF4444"))
+    painter.drawEllipse(QPointF(cx, cy), radius, radius)
+
+    icon_sz = max(10, round(badge_d * 0.56))
+    mic_pix = get_svg_pixmap("mic-off", color="#FFFFFF", size=icon_sz)
+    painter.drawPixmap(
+        round(cx - icon_sz / 2.0),
+        round(cy - icon_sz / 2.0),
+        mic_pix,
+    )
+    painter.restore()
+
+
+@lru_cache(maxsize=32)
+def _get_vignette_mask(w: int, h: int) -> np.ndarray:
+    """Retorna máscara radial float32 cacheada (h, w, 1) para efeito de vinheta suave."""
+    x = np.linspace(-1.0, 1.0, max(1, int(w)), dtype=np.float32)
+    y = np.linspace(-1.0, 1.0, max(1, int(h)), dtype=np.float32)
+    xv, yv = np.meshgrid(x, y)
+    r2 = xv * xv + yv * yv
+    mask = np.clip(1.0 - 0.36 * r2, 0.35, 1.0)
+    return mask[:, :, np.newaxis]
+
+
+def apply_video_adjustments(
+    frame_bgr: np.ndarray,
+    brightness: int = 0,
+    contrast: int = 100,
+    saturation: int = 100,
+    video_filter: str = VIDEO_FILTER_NATURAL,
+) -> np.ndarray:
+    """
+    Aplica ajustes leves de brilho, contraste, saturação e filtro rápido sobre um
+    frame BGR já redimensionado (custo mínimo de CPU; no-op quando tudo está no padrão).
+    """
+    brightness = max(-50, min(50, int(brightness)))
+    contrast = max(50, min(150, int(contrast)))
+    saturation = max(0, min(200, int(saturation)))
+    vfilter = video_filter if video_filter in VIDEO_FILTERS else VIDEO_FILTER_NATURAL
+
+    if (
+        brightness == 0
+        and contrast == 100
+        and saturation == 100
+        and vfilter == VIDEO_FILTER_NATURAL
+    ):
+        return frame_bgr
+
+    out = frame_bgr
+    if brightness != 0 or contrast != 100:
+        alpha = contrast / 100.0
+        beta = brightness * 1.6 + 128.0 * (1.0 - alpha)
+        out = cv2.convertScaleAbs(out, alpha=alpha, beta=beta)
+
+    if vfilter == VIDEO_FILTER_BW:
+        gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+        out = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    else:
+        if saturation != 100:
+            hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV).astype(np.float32)
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * (saturation / 100.0), 0.0, 255.0)
+            out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+        if vfilter == VIDEO_FILTER_WARM:
+            f = out.astype(np.float32)
+            f[:, :, 0] *= 0.90  # B
+            f[:, :, 1] *= 1.03  # G
+            f[:, :, 2] *= 1.14  # R
+            out = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        elif vfilter == VIDEO_FILTER_COOL:
+            f = out.astype(np.float32)
+            f[:, :, 0] *= 1.14  # B
+            f[:, :, 1] *= 1.02  # G
+            f[:, :, 2] *= 0.90  # R
+            out = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        elif vfilter == VIDEO_FILTER_VIGNETTE:
+            h, w = out.shape[:2]
+            mask = _get_vignette_mask(w, h)
+            out = np.clip(out.astype(np.float32) * mask, 0.0, 255.0).astype(np.uint8)
+
+    return out
+
+
+def process_frame(
+    frame,
+    zoom,
+    pan_x,
+    pan_y,
+    target_w,
+    target_h,
+    mirror=True,
+    *,
+    brightness: int = 0,
+    contrast: int = 100,
+    saturation: int = 100,
+    video_filter: str = VIDEO_FILTER_NATURAL,
+    bg_processor=None,
+    vbg_mode: str = "Nenhum",
+    vbg_engine: str = "IA (Automático)",
+    vbg_blur: int = 21,
+    vbg_color: str = "#161A24",
+    vbg_color_2: str = "#5B7CFA",
+    vbg_image: str = "",
+    vbg_chroma_color: str = "#00ff00",
+    vbg_chroma_tolerance: int = 45,
+):
     """
     Recebe um frame bruto do OpenCV (numpy array) e aplica zoom, pan, crop de
     aspect ratio, redimensionamento antecipado (CV2), espelhamento opcional e
@@ -173,9 +414,30 @@ def process_frame(frame, zoom, pan_x, pan_y, target_w, target_h, mirror=True):
         )
         frame = cv2.resize(frame, (target_w, target_h), interpolation=interp)
 
-    # Passo 4: Espelhamento opcional e conversão de espaço de cor
+    # Passo 4: Espelhamento opcional da webcam, fundo virtual, ajustes de imagem e BGR->RGB
     if mirror:
         frame = cv2.flip(frame, 1)
+
+    if bg_processor is not None and vbg_mode and vbg_mode != "Nenhum":
+        frame = bg_processor.apply(
+            frame,
+            mode=vbg_mode,
+            engine=vbg_engine,
+            blur_strength=vbg_blur,
+            color1=vbg_color,
+            color2=vbg_color_2,
+            image_path=vbg_image,
+            chroma_color=vbg_chroma_color,
+            chroma_tolerance=vbg_chroma_tolerance,
+        )
+
+    frame = apply_video_adjustments(
+        frame,
+        brightness=brightness,
+        contrast=contrast,
+        saturation=saturation,
+        video_filter=video_filter,
+    )
 
     frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     if not frame.flags["C_CONTIGUOUS"]:
@@ -199,11 +461,24 @@ def create_masked_pixmap(
     border_color,
     border_width=6.0,
     show_border=True,
+    *,
+    corner_radius: int | None = None,
+    border_style: str = BORDER_STYLE_SOLID,
+    border_color_2: str = "",
+    border_gradient_angle: int = 45,
+    drop_shadow: bool = False,
+    glow_color: str = "",
+    reserve_effect_pad: bool = False,
+    bg_mode: str = "Transparente",
+    bg_color: str = "#161A24",
+    bg_color_2: str = "#5B7CFA",
+    bg_pixmap: QPixmap | None = None,
+    show_mute_badge: bool = False,
 ):
     """
-    Gera um QPixmap final com o formato especificado (Círculo ou Retângulo Arredondado)
-    e aplica a borda colorida sobre a imagem. Pinta QImage diretamente sem conversões
-    ou redimensionamentos duplicados quando já está no tamanho alvo.
+    Gera um QPixmap final com o formato especificado (Círculo ou Retângulo Arredondado),
+    fundo opcional (para transparências), efeitos (sombra projetada / glow de áudio),
+    borda (sólida, gradiente ou anel duplo) e badge opcional de microfone mudo.
     """
     if target_w <= 0 or target_h <= 0:
         return QPixmap()
@@ -217,45 +492,162 @@ def create_masked_pixmap(
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    clip_margin = max(3.0, border_width / 2.0) if show_border else 1.0
-    path = _get_mask_path(target_w, target_h, mode, clip_margin)
+    has_glow = bool(glow_color and QColor(glow_color).isValid())
+    effect_pad = (
+        max(6.0, min(12.0, min(target_w, target_h) * 0.04))
+        if (drop_shadow or has_glow or reserve_effect_pad)
+        else 0.0
+    )
+    base_margin = max(3.0, border_width / 2.0) if show_border else 1.0
+    clip_margin = min(
+        base_margin + effect_pad, max(1.0, min(target_w, target_h) / 2.0 - 4.0)
+    )
+    path = _get_mask_path(target_w, target_h, mode, clip_margin, corner_radius)
+
+    # Recorte estritamente externo para sombra e glow (nunca vazam para dentro da borda/transparência)
+    if drop_shadow or has_glow:
+        outer_clip = QPainterPath()
+        outer_clip.addRect(0.0, 0.0, float(target_w), float(target_h))
+        outer_clip = outer_clip.subtracted(path)
+
+        painter.save()
+        painter.setClipPath(outer_clip)
+
+        # 1. Sombra projetada suave (apenas exterior)
+        if drop_shadow:
+            for spread, alpha in ((10.0, 14), (6.0, 24), (3.0, 38)):
+                painter.save()
+                painter.translate(0.0, 2.5)
+                shadow_pen = QPen(QColor(0, 0, 0, alpha))
+                shadow_pen.setWidthF(spread)
+                painter.setPen(shadow_pen)
+                painter.setBrush(QColor(0, 0, 0, alpha))
+                painter.drawPath(path)
+                painter.restore()
+
+        # 2. Glow externo suave reativo ao áudio (apenas exterior)
+        if has_glow:
+            glow_base = QColor(glow_color)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            base_w = float(border_width if show_border else 4.0)
+            for extra_w, alpha in (
+                (14.0, 14),
+                (10.0, 24),
+                (7.0, 38),
+                (4.0, 56),
+            ):
+                gc = QColor(glow_base)
+                gc.setAlpha(alpha)
+                gpen = QPen(gc)
+                gpen.setWidthF(base_w + extra_w)
+                painter.setPen(gpen)
+                painter.drawPath(path)
+
+        painter.restore()
+
     painter.setClipPath(path)
 
+    # 3. Fundo dentro da máscara (útil para avatares PNG/WebP transparentes)
+    dest_rect = (
+        QRectF(
+            math.floor(clip_margin) - 1.0,
+            math.floor(clip_margin) - 1.0,
+            max(1.0, math.ceil(target_w - 2 * clip_margin) + 2.0),
+            max(1.0, math.ceil(target_h - 2 * clip_margin) + 2.0),
+        )
+        if effect_pad > 0.0
+        else QRectF(0.0, 0.0, float(target_w), float(target_h))
+    )
+    if bg_mode == "Cor Sólida":
+        bc = QColor(bg_color)
+        if not bc.isValid():
+            bc = QColor("#161A24")
+        painter.fillPath(path, bc)
+    elif bg_mode == "Gradiente":
+        bg_grad = _build_linear_gradient(
+            target_w, target_h, bg_color or "#161A24", bg_color_2 or "#5B7CFA", 45.0
+        )
+        painter.fillPath(path, QBrush(bg_grad))
+    elif bg_mode == "Imagem" and bg_pixmap is not None and not bg_pixmap.isNull():
+        scaled_bg = bg_pixmap.scaled(
+            target_w,
+            target_h,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        bg_x = (scaled_bg.width() - target_w) // 2
+        bg_y = (scaled_bg.height() - target_h) // 2
+        painter.drawPixmap(0, 0, scaled_bg, bg_x, bg_y, target_w, target_h)
+
+    # 4. Imagem / Frame principal
+    draw_x = round(dest_rect.x())
+    draw_y = round(dest_rect.y())
+    draw_w = max(1, round(dest_rect.width()))
+    draw_h = max(1, round(dest_rect.height()))
+
     if isinstance(image_or_pixmap, QImage):
-        if image_or_pixmap.width() == target_w and image_or_pixmap.height() == target_h:
+        if (
+            effect_pad == 0.0
+            and image_or_pixmap.width() == target_w
+            and image_or_pixmap.height() == target_h
+        ):
             painter.drawImage(0, 0, image_or_pixmap)
         else:
             scaled = image_or_pixmap.scaled(
-                target_w,
-                target_h,
+                draw_w,
+                draw_h,
                 Qt.AspectRatioMode.IgnoreAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            painter.drawImage(0, 0, scaled)
+            painter.drawImage(draw_x, draw_y, scaled)
     else:
-        if image_or_pixmap.width() == target_w and image_or_pixmap.height() == target_h:
+        if (
+            effect_pad == 0.0
+            and image_or_pixmap.width() == target_w
+            and image_or_pixmap.height() == target_h
+        ):
             painter.drawPixmap(0, 0, image_or_pixmap)
         else:
             pixmap = image_or_pixmap.scaled(
-                target_w,
-                target_h,
+                draw_w,
+                draw_h,
                 Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            crop_x = (pixmap.width() - target_w) // 2
-            crop_y = (pixmap.height() - target_h) // 2
-            painter.drawPixmap(0, 0, pixmap, crop_x, crop_y, target_w, target_h)
+            crop_x = (pixmap.width() - draw_w) // 2
+            crop_y = (pixmap.height() - draw_h) // 2
+            painter.drawPixmap(draw_x, draw_y, pixmap, crop_x, crop_y, draw_w, draw_h)
 
     painter.setClipping(False)
 
+    # 5. Borda (Sólida, Gradiente ou Anel Duplo)
     if show_border and border_width > 0:
         color = QColor(border_color)
         if not color.isValid():
             color = QColor("#4d6fc4")
-        pen = QPen(color)
-        pen.setWidthF(float(border_width))
-        painter.setPen(pen)
-        painter.drawPath(path)
+
+        if border_style == BORDER_STYLE_GRADIENT:
+            grad = _build_linear_gradient(
+                target_w,
+                target_h,
+                color.name(),
+                border_color_2 or "#A855F7",
+                border_gradient_angle,
+            )
+            pen = QPen(QBrush(grad), float(border_width))
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        else:
+            pen = QPen(color)
+            pen.setWidthF(float(border_width))
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+
+    # 6. Badge de microfone mudo
+    if show_mute_badge:
+        _draw_mute_badge(painter, target_w, target_h, mode, clip_margin)
 
     painter.end()
     return out_pixmap
@@ -353,6 +745,7 @@ def blend_pixmaps(from_pix: QPixmap, to_pix: QPixmap, t: float) -> QPixmap:
 
 class VideoProcessor:
     process_frame = staticmethod(process_frame)
+    apply_video_adjustments = staticmethod(apply_video_adjustments)
     process_avatar = staticmethod(process_avatar)
     create_masked_pixmap = staticmethod(create_masked_pixmap)
     compute_dimensions = staticmethod(compute_dimensions)

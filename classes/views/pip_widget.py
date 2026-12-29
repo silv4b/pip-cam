@@ -6,16 +6,22 @@ from PyQt6.QtWidgets import QLabel, QWidget
 
 from classes.core.audio_analyzer import SharedAudioManager
 from classes.core.avatar_manager import (
+    AVATAR_BG_GLOBAL_UI_OPTIONS,
+    AVATAR_BG_MODE_IMAGE,
+    AVATAR_BG_MODE_TRANSPARENT,
     AVATAR_BORDER_MODE_AUDIO,
     AVATAR_BORDER_MODE_SOLID,
     AvatarManager,
 )
+from classes.core.background_processor import VBG_ENGINE_AI, VBG_MODE_NONE
 from classes.core.camera_worker import CameraWorker
 from classes.core.config_manager import ConfigManager
 from classes.core.device_manager import DeviceManager
 from classes.core.hotkey_manager import format_hotkey_display
 from classes.core.video_processor import (
+    BORDER_STYLE_SOLID,
     SUPPORTED_MODES,
+    VIDEO_FILTER_NATURAL,
     VideoProcessor,
     blend_pixmaps,
     compute_dimensions,
@@ -76,6 +82,37 @@ class PipCameraWidget(QWidget):
         avatar_border_color="",
         cam_name="",
         border_width=6.0,
+        border_style=BORDER_STYLE_SOLID,
+        border_color_2="#A855F7",
+        border_gradient_angle=45,
+        audio_idle_color="#2d2d2d",
+        audio_active_color="#2ecc71",
+        audio_glow=True,
+        corner_radius=25,
+        drop_shadow=False,
+        widget_opacity=100,
+        click_through_opacity=65,
+        show_mute_badge=True,
+        avatar_bg_mode=AVATAR_BG_MODE_TRANSPARENT,
+        avatar_bg_color="#161A24",
+        avatar_bg_color_2="#5B7CFA",
+        avatar_bg_image="",
+        avatar_item_bg_mode="",
+        avatar_item_bg_color="",
+        avatar_item_bg_color_2="",
+        avatar_item_bg_image="",
+        video_brightness=0,
+        video_contrast=100,
+        video_saturation=100,
+        video_filter=VIDEO_FILTER_NATURAL,
+        virtual_bg_mode=VBG_MODE_NONE,
+        virtual_bg_engine=VBG_ENGINE_AI,
+        virtual_bg_blur=21,
+        virtual_bg_color="#161A24",
+        virtual_bg_color_2="#5B7CFA",
+        virtual_bg_image="",
+        virtual_bg_chroma_color="#00ff00",
+        virtual_bg_chroma_tolerance=45,
         mirror_video=True,
         snap_to_edges=True,
         click_through=False,
@@ -104,6 +141,20 @@ class PipCameraWidget(QWidget):
         self.pan_x = int(pan_x)
         self.pan_y = int(pan_y)
         self.mirror_video = bool(mirror_video)
+        self.video_brightness = max(-50, min(50, int(video_brightness)))
+        self.video_contrast = max(50, min(150, int(video_contrast)))
+        self.video_saturation = max(0, min(200, int(video_saturation)))
+        self.video_filter = str(video_filter or VIDEO_FILTER_NATURAL)
+        self.virtual_bg_mode = str(virtual_bg_mode or VBG_MODE_NONE)
+        self.virtual_bg_engine = str(virtual_bg_engine or VBG_ENGINE_AI)
+        self.virtual_bg_blur = max(5, min(55, int(virtual_bg_blur)))
+        self.virtual_bg_color = str(virtual_bg_color or "#161A24")
+        self.virtual_bg_color_2 = str(virtual_bg_color_2 or "#5B7CFA")
+        self.virtual_bg_image = str(virtual_bg_image or "")
+        self.virtual_bg_chroma_color = str(virtual_bg_chroma_color or "#00ff00")
+        self.virtual_bg_chroma_tolerance = max(
+            5, min(100, int(virtual_bg_chroma_tolerance))
+        )
 
         self.avatar_path = avatar_path
         self.avatar_id = str(avatar_id or "").strip()
@@ -122,7 +173,30 @@ class PipCameraWidget(QWidget):
         self.use_avatar = False
 
         self.border_width = float(border_width)
+        self.border_style = str(border_style or BORDER_STYLE_SOLID)
+        self.border_color_2 = str(border_color_2 or "#A855F7")
+        self.border_gradient_angle = int(border_gradient_angle)
+        self.audio_idle_color = str(audio_idle_color or "#2d2d2d")
+        self.audio_active_color = str(audio_active_color or "#2ecc71")
+        self.audio_glow = bool(audio_glow)
+        self.corner_radius = max(0, min(60, int(corner_radius)))
+        self.drop_shadow = bool(drop_shadow)
+        self.widget_opacity = max(30, min(100, int(widget_opacity)))
+        self.click_through_opacity = max(20, min(100, int(click_through_opacity)))
+        self.show_mute_badge = bool(show_mute_badge)
         self.show_border = bool(show_border)
+
+        self._global_avatar_bg_mode = str(avatar_bg_mode or AVATAR_BG_MODE_TRANSPARENT)
+        self._global_avatar_bg_color = str(avatar_bg_color or "#161A24")
+        self._global_avatar_bg_color_2 = str(avatar_bg_color_2 or "#5B7CFA")
+        self._global_avatar_bg_image = str(avatar_bg_image or "")
+        self.avatar_item_bg_mode = str(avatar_item_bg_mode or "").strip()
+        self.avatar_item_bg_color = str(avatar_item_bg_color or "").strip()
+        self.avatar_item_bg_color_2 = str(avatar_item_bg_color_2 or "").strip()
+        self.avatar_item_bg_image = str(avatar_item_bg_image or "").strip()
+        self._cached_bg_path = ""
+        self._cached_bg_pixmap: QPixmap | None = None
+        self._is_audio_active = False
 
         self.hide_toolbar_flag = bool(hide_toolbar)
         self.snap_to_edges = bool(snap_to_edges)
@@ -269,6 +343,18 @@ class PipCameraWidget(QWidget):
             target_h=self.curr_h,
             mirror=self.mirror_video,
             fps=30,
+            brightness=self.video_brightness,
+            contrast=self.video_contrast,
+            saturation=self.video_saturation,
+            video_filter=self.video_filter,
+            vbg_mode=self.virtual_bg_mode,
+            vbg_engine=self.virtual_bg_engine,
+            vbg_blur=self.virtual_bg_blur,
+            vbg_color=self.virtual_bg_color,
+            vbg_color_2=self.virtual_bg_color_2,
+            vbg_image=self.virtual_bg_image,
+            vbg_chroma_color=self.virtual_bg_chroma_color,
+            vbg_chroma_tolerance=self.virtual_bg_chroma_tolerance,
         )
         self.camera_worker.frame_ready.connect(self._on_frame_ready)
         self.camera_worker.status_changed.connect(self._on_camera_status_changed)
@@ -445,20 +531,81 @@ class PipCameraWidget(QWidget):
             self._detach_audio()
 
     def _recompute_border_color(self) -> bool:
-        """Recalcula a cor efetiva da borda; retorna True se a cor mudou."""
+        """Recalcula a cor efetiva da borda; retorna True se a cor ou estado de glow mudou."""
+        prev_audio_active = self._is_audio_active
         if self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO:
             if self.is_mic_muted:
                 new_color = "#e74c3c"
+                self._is_audio_active = False
             else:
+                self._is_audio_active = self.audio_level > self.audio_threshold
                 new_color = (
-                    "#2ecc71" if self.audio_level > self.audio_threshold else "#2d2d2d"
+                    self.audio_active_color
+                    if self._is_audio_active
+                    else self.audio_idle_color
                 )
         else:
+            self._is_audio_active = False
             new_color = self._effective_border_color()
 
-        changed = new_color != self.current_border_color
+        changed = (
+            new_color != self.current_border_color
+            or self._is_audio_active != prev_audio_active
+        )
         self.current_border_color = new_color
         return changed
+
+    def _effective_border_style(self) -> str:
+        if self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO:
+            return BORDER_STYLE_SOLID
+        return self.border_style
+
+    def _effective_glow_color(self) -> str:
+        if (
+            self.audio_glow
+            and self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO
+            and self._is_audio_active
+            and not self.is_mic_muted
+        ):
+            return self.audio_active_color
+        return ""
+
+    def _reserve_effect_pad(self) -> bool:
+        return bool(
+            self.drop_shadow
+            or (
+                self.audio_glow
+                and self._effective_border_mode() == AVATAR_BORDER_MODE_AUDIO
+            )
+        )
+
+    def _effective_avatar_bg(self) -> tuple[str, str, str, QPixmap | None]:
+        if self.avatar_item_bg_mode in AVATAR_BG_GLOBAL_UI_OPTIONS:
+            bg_mode = self.avatar_item_bg_mode
+            bg_c1 = self.avatar_item_bg_color or self._global_avatar_bg_color
+            bg_c2 = self.avatar_item_bg_color_2 or self._global_avatar_bg_color_2
+            bg_img = self.avatar_item_bg_image or self._global_avatar_bg_image
+        else:
+            bg_mode = self._global_avatar_bg_mode
+            bg_c1 = self._global_avatar_bg_color
+            bg_c2 = self._global_avatar_bg_color_2
+            bg_img = self._global_avatar_bg_image
+
+        bg_pix = None
+        if bg_mode == AVATAR_BG_MODE_IMAGE and bg_img:
+            if bg_img != self._cached_bg_path:
+                self._cached_bg_path = bg_img
+                if os.path.isfile(bg_img):
+                    loaded = QPixmap(bg_img)
+                    self._cached_bg_pixmap = loaded if not loaded.isNull() else None
+                else:
+                    self._cached_bg_pixmap = None
+            bg_pix = self._cached_bg_pixmap
+        return bg_mode, bg_c1, bg_c2, bg_pix
+
+    def _target_window_opacity(self) -> float:
+        pct = self.click_through_opacity if self.click_through else self.widget_opacity
+        return max(0.15, min(1.0, float(pct) / 100.0))
 
     def _sync_toolbar_states(self):
         self.controls_container.update_states(
@@ -562,6 +709,14 @@ class PipCameraWidget(QWidget):
             self.current_border_color,
             border_width=self.border_width,
             show_border=self.show_border,
+            corner_radius=self.corner_radius,
+            border_style=self._effective_border_style(),
+            border_color_2=self.border_color_2,
+            border_gradient_angle=self.border_gradient_angle,
+            drop_shadow=self.drop_shadow,
+            glow_color=self._effective_glow_color(),
+            reserve_effect_pad=self._reserve_effect_pad(),
+            show_mute_badge=(self.show_mute_badge and self.is_mic_muted),
         )
         self._present_pixmap(pixmap)
 
@@ -571,6 +726,16 @@ class PipCameraWidget(QWidget):
             return
 
         eff_mode = self._effective_mode()
+        eff_style = self._effective_border_style()
+        glow_col = self._effective_glow_color()
+        reserve_pad = self._reserve_effect_pad()
+        mute_badge = self.show_mute_badge and self.is_mic_muted
+        bg_mode, bg_c1, bg_c2, bg_pix = self._effective_avatar_bg()
+        bg_img_key = (
+            self.avatar_item_bg_image or self._global_avatar_bg_image
+            if bg_mode == AVATAR_BG_MODE_IMAGE
+            else ""
+        )
         cache_key = (
             self.avatar_path,
             self.avatar_zoom,
@@ -583,6 +748,18 @@ class PipCameraWidget(QWidget):
             self.current_border_color,
             self.border_width,
             self.show_border,
+            self.corner_radius,
+            eff_style,
+            self.border_color_2,
+            self.border_gradient_angle,
+            self.drop_shadow,
+            glow_col,
+            reserve_pad,
+            mute_badge,
+            bg_mode,
+            bg_c1,
+            bg_c2,
+            bg_img_key,
         )
         if (
             cache_key == self._avatar_cache_key
@@ -608,6 +785,18 @@ class PipCameraWidget(QWidget):
             self.current_border_color,
             border_width=self.border_width,
             show_border=self.show_border,
+            corner_radius=self.corner_radius,
+            border_style=eff_style,
+            border_color_2=self.border_color_2,
+            border_gradient_angle=self.border_gradient_angle,
+            drop_shadow=self.drop_shadow,
+            glow_color=glow_col,
+            reserve_effect_pad=reserve_pad,
+            bg_mode=bg_mode,
+            bg_color=bg_c1,
+            bg_color_2=bg_c2,
+            bg_pixmap=bg_pix,
+            show_mute_badge=mute_badge,
         )
         self._avatar_cache_key = cache_key
         self._avatar_cached_pixmap = pixmap
@@ -622,6 +811,18 @@ class PipCameraWidget(QWidget):
                 target_w=self.curr_w,
                 target_h=self.curr_h,
                 mirror=self.mirror_video,
+                brightness=self.video_brightness,
+                contrast=self.video_contrast,
+                saturation=self.video_saturation,
+                video_filter=self.video_filter,
+                vbg_mode=self.virtual_bg_mode,
+                vbg_engine=self.virtual_bg_engine,
+                vbg_blur=self.virtual_bg_blur,
+                vbg_color=self.virtual_bg_color,
+                vbg_color_2=self.virtual_bg_color_2,
+                vbg_image=self.virtual_bg_image,
+                vbg_chroma_color=self.virtual_bg_chroma_color,
+                vbg_chroma_tolerance=self.virtual_bg_chroma_tolerance,
             )
 
     def _refresh_display(self):
@@ -665,10 +866,95 @@ class PipCameraWidget(QWidget):
                         self.mode_key = f"{self.cam_name}_{self.mode}"
         if "border_width" in settings:
             self.border_width = float(settings["border_width"])
+        if "border_style" in settings:
+            self.border_style = str(settings["border_style"] or BORDER_STYLE_SOLID)
+        if "border_color_2" in settings:
+            self.border_color_2 = str(settings["border_color_2"] or "#A855F7")
+        if "border_gradient_angle" in settings:
+            self.border_gradient_angle = int(settings["border_gradient_angle"])
+        if "audio_idle_color" in settings:
+            self.audio_idle_color = str(settings["audio_idle_color"] or "#2d2d2d")
+        if "audio_active_color" in settings:
+            self.audio_active_color = str(settings["audio_active_color"] or "#2ecc71")
+        if "audio_glow" in settings:
+            self.audio_glow = bool(settings["audio_glow"])
+        if "corner_radius" in settings:
+            self.corner_radius = max(0, min(60, int(settings["corner_radius"])))
+        if "drop_shadow" in settings:
+            self.drop_shadow = bool(settings["drop_shadow"])
+        opacity_changed = False
+        if "widget_opacity" in settings:
+            new_op = max(30, min(100, int(settings["widget_opacity"])))
+            if new_op != self.widget_opacity:
+                self.widget_opacity = new_op
+                opacity_changed = True
+        if "click_through_opacity" in settings:
+            new_ct_op = max(20, min(100, int(settings["click_through_opacity"])))
+            if new_ct_op != self.click_through_opacity:
+                self.click_through_opacity = new_ct_op
+                opacity_changed = True
+        if opacity_changed and self.isVisible() and not self._closing_with_fade:
+            self.setWindowOpacity(self._target_window_opacity())
+        if "show_mute_badge" in settings:
+            self.show_mute_badge = bool(settings["show_mute_badge"])
+        if "avatar_bg_mode" in settings:
+            self._global_avatar_bg_mode = str(
+                settings["avatar_bg_mode"] or AVATAR_BG_MODE_TRANSPARENT
+            )
+        if "avatar_bg_color" in settings:
+            self._global_avatar_bg_color = str(settings["avatar_bg_color"] or "#161A24")
+        if "avatar_bg_color_2" in settings:
+            self._global_avatar_bg_color_2 = str(
+                settings["avatar_bg_color_2"] or "#5B7CFA"
+            )
+        if "avatar_bg_image" in settings:
+            self._global_avatar_bg_image = str(settings["avatar_bg_image"] or "")
+        if "avatar_item_bg_mode" in settings:
+            self.avatar_item_bg_mode = str(settings["avatar_item_bg_mode"] or "").strip()
+        if "avatar_item_bg_color" in settings:
+            self.avatar_item_bg_color = str(
+                settings["avatar_item_bg_color"] or ""
+            ).strip()
+        if "avatar_item_bg_color_2" in settings:
+            self.avatar_item_bg_color_2 = str(
+                settings["avatar_item_bg_color_2"] or ""
+            ).strip()
+        if "avatar_item_bg_image" in settings:
+            self.avatar_item_bg_image = str(
+                settings["avatar_item_bg_image"] or ""
+            ).strip()
         if "show_border" in settings:
             self.show_border = bool(settings["show_border"])
         if "mirror_video" in settings:
             self.mirror_video = bool(settings["mirror_video"])
+        if "video_brightness" in settings:
+            self.video_brightness = max(-50, min(50, int(settings["video_brightness"])))
+        if "video_contrast" in settings:
+            self.video_contrast = max(50, min(150, int(settings["video_contrast"])))
+        if "video_saturation" in settings:
+            self.video_saturation = max(0, min(200, int(settings["video_saturation"])))
+        if "video_filter" in settings:
+            self.video_filter = str(settings["video_filter"] or VIDEO_FILTER_NATURAL)
+        if "virtual_bg_mode" in settings:
+            self.virtual_bg_mode = str(settings["virtual_bg_mode"] or VBG_MODE_NONE)
+        if "virtual_bg_engine" in settings:
+            self.virtual_bg_engine = str(settings["virtual_bg_engine"] or VBG_ENGINE_AI)
+        if "virtual_bg_blur" in settings:
+            self.virtual_bg_blur = max(5, min(55, int(settings["virtual_bg_blur"])))
+        if "virtual_bg_color" in settings:
+            self.virtual_bg_color = str(settings["virtual_bg_color"] or "#161A24")
+        if "virtual_bg_color_2" in settings:
+            self.virtual_bg_color_2 = str(settings["virtual_bg_color_2"] or "#5B7CFA")
+        if "virtual_bg_image" in settings:
+            self.virtual_bg_image = str(settings["virtual_bg_image"] or "")
+        if "virtual_bg_chroma_color" in settings:
+            self.virtual_bg_chroma_color = str(
+                settings["virtual_bg_chroma_color"] or "#00ff00"
+            )
+        if "virtual_bg_chroma_tolerance" in settings:
+            self.virtual_bg_chroma_tolerance = max(
+                5, min(100, int(settings["virtual_bg_chroma_tolerance"]))
+            )
         if "snap_to_edges" in settings:
             self.snap_to_edges = bool(settings["snap_to_edges"])
         if "hide_toolbar" in settings:
@@ -1098,6 +1384,12 @@ class PipCameraWidget(QWidget):
             self.show()
             self.move(current_pos)
             self._refresh_display()
+            self._start_fade(
+                self.windowOpacity(),
+                self._target_window_opacity(),
+                140,
+                QEasingCurve.Type.OutCubic,
+            )
             if not self.click_through:
                 self.raise_()
                 self.activateWindow()
@@ -1149,7 +1441,9 @@ class PipCameraWidget(QWidget):
             self.activateWindow()
             if not self.use_avatar:
                 self.camera_worker.set_paused(False, release_device=False)
-            self._start_fade(0.0, 1.0, 180, QEasingCurve.Type.OutCubic)
+            self._start_fade(
+                0.0, self._target_window_opacity(), 180, QEasingCurve.Type.OutCubic
+            )
 
     def _on_fade_out_finished(self):
         self.hide()
@@ -1169,13 +1463,14 @@ class PipCameraWidget(QWidget):
         self._initializing = False
         if self.use_avatar and self.avatar_pixmap:
             self._render_avatar_if_needed()
+        target_op = self._target_window_opacity()
         if was_initializing:
-            self._start_fade(0.0, 1.0, 180, QEasingCurve.Type.OutCubic)
+            self._start_fade(0.0, target_op, 180, QEasingCurve.Type.OutCubic)
         elif self.windowOpacity() < 0.05 and (
             self._fade_anim is None
             or self._fade_anim.state() != QPropertyAnimation.State.Running
         ):
-            self._start_fade(0.0, 1.0, 160, QEasingCurve.Type.OutCubic)
+            self._start_fade(0.0, target_op, 160, QEasingCurve.Type.OutCubic)
 
     def update_ui_geometry(self):
         """
