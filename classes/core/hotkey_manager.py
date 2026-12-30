@@ -219,6 +219,11 @@ class HotkeyManager:
             "toggle_click_through": (
                 lambda: self.signals.toggle_click_through_signal.emit()
             ),
+            "next_widget_preset": (
+                lambda: self.signals.next_widget_preset_signal.emit()
+            ),
+            "cycle_corner": lambda: self.signals.cycle_corner_signal.emit(),
+            "toggle_freeze": lambda: self.signals.toggle_freeze_signal.emit(),
         }
 
     def setup_global_hotkeys(

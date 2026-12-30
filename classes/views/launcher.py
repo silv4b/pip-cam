@@ -9,9 +9,19 @@ from PyQt6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QUrl,
     QVariantAnimation,
 )
-from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QIntValidator, QPixmap
+from PyQt6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QIntValidator,
+    QMovie,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
@@ -70,12 +80,14 @@ from classes.core.camera_worker import CameraWorker
 from classes.core.config_manager import ConfigManager
 from classes.core.device_manager import DeviceManager
 from classes.core.hotkey_manager import HotkeyManager, format_hotkey_display
+from classes.core.update_checker import UpdateCheckerWorker
 from classes.core.video_processor import (
     APPEARANCE_PRESETS,
     BORDER_STYLE_GRADIENT,
     BORDER_STYLE_SOLID,
     BORDER_STYLES,
     SUPPORTED_MODES,
+    SUPPORTED_ROTATIONS,
     VIDEO_FILTER_NATURAL,
     VIDEO_FILTERS,
     VideoProcessor,
@@ -102,6 +114,7 @@ from classes.ui.modern_widgets import (
     ModernMessageDialog,
     SettingsCard,
     SidebarNavButton,
+    SliderValueBadge,
     SmoothScrollArea,
     SmoothSlider,
     SmoothVUMeter,
@@ -124,6 +137,7 @@ from classes.views.pip_widget import (
     PipCameraWidget,
 )
 from utils.functions import (
+    APP_VERSION,
     AVATAR_DIR,
     BASE_DIR,
     DEFAULT_HOTKEYS,
@@ -193,13 +207,24 @@ class Launcher(QWidget):
         self._widget_is_dirty: bool = False
         self._cached_avatar_path: str = ""
         self._cached_avatar_pixmap: QPixmap | None = None
+        self._cached_avatar_movie: QMovie | None = None
         self._cached_avatar_render_key: tuple | None = None
         self._cached_avatar_rendered: QPixmap | None = None
         self._cached_bg_path: str = ""
         self._cached_bg_pixmap: QPixmap | None = None
         self._avatar_bg_image_path: str = ""
         self._avatar_item_bg_image_path: str = ""
+        self._avatar_talking_path: str = ""
         self._virtual_bg_image_path: str = ""
+        self._custom_mask_path: str = ""
+        self._cached_mask_path: str = ""
+        self._cached_mask_pixmap: QPixmap | None = None
+        self._preview_grad_angle: float = 45.0
+        self._preview_grad_timer = QTimer(self)
+        self._preview_grad_timer.setInterval(33)
+        self._preview_grad_timer.timeout.connect(self._on_preview_grad_tick)
+        self._update_worker: UpdateCheckerWorker | None = None
+        self._latest_release_url: str = ""
 
         self.mic_preview_analyzer: AudioAnalyzer | None = None
         self.mic_level_threshold: float = float(
@@ -240,6 +265,9 @@ class Launcher(QWidget):
                 self._tray_toggle_click_through
             )
             self.tray_icon.close_widgets_requested.connect(self.close_all_pips)
+            self.tray_icon.widget_preset_requested.connect(
+                self._tray_apply_widget_preset
+            )
 
         # ==========================================
         # Layout Principal (TopDivider | Sidebar | Páginas + Preview)
@@ -399,7 +427,13 @@ class Launcher(QWidget):
         return btn
 
     def _make_slider_control(
-        self, slider: QSlider, badge: QLabel
+        self,
+        slider: QSlider,
+        badge: QLabel | SliderValueBadge,
+        *,
+        scale: float = 1.0,
+        allow_float: bool = False,
+        formatter=None,
     ) -> QWidget:
         container = QWidget()
         layout = QHBoxLayout(container)
@@ -407,7 +441,14 @@ class Launcher(QWidget):
         layout.setSpacing(10)
         badge.setObjectName("ValueBadge")
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedWidth(52)
+        badge.setFixedWidth(56)
+        if isinstance(badge, SliderValueBadge):
+            badge.bind_slider(
+                slider,
+                scale=scale,
+                allow_float=allow_float,
+                formatter=formatter,
+            )
         layout.addWidget(slider, 1)
         layout.addWidget(badge)
         return container
@@ -828,38 +869,78 @@ class Launcher(QWidget):
 
         self.zoom_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.zoom_slider.setRange(100, 500)
+        self.zoom_slider.setSingleStep(10)
         self.zoom_slider.setValue(100)
-        self.zoom_label = QLabel("1.0x")
+        self.zoom_label = SliderValueBadge("1.0x")
         self.zoom_slider.valueChanged.connect(self.update_zoom_label)
         self.zoom_slider.valueChanged.connect(self._on_setting_changed)
         self.zoom_slider.sliderPressed.connect(self._cancel_framing_reset_anim)
         card_crop.add_widget_row(
-            "Zoom / Corte", self._make_slider_control(self.zoom_slider, self.zoom_label)
+            "Zoom / Corte",
+            self._make_slider_control(
+                self.zoom_slider,
+                self.zoom_label,
+                scale=100.0,
+                allow_float=True,
+                formatter=lambda v: f"{v / 100:.1f}x",
+            ),
         )
 
         self.pan_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.pan_slider.setRange(0, 100)
         self.pan_slider.setValue(50)
         self.pan_slider.setSingleStep(5)
-        self.pan_label = QLabel("Centro")
+        self.pan_label = SliderValueBadge("Centro")
         self.pan_slider.valueChanged.connect(self.update_pan_label)
         self.pan_slider.valueChanged.connect(self._on_setting_changed)
         self.pan_slider.sliderPressed.connect(self._cancel_framing_reset_anim)
         card_crop.add_widget_row(
-            "Alinhamento Y", self._make_slider_control(self.pan_slider, self.pan_label)
+            "Alinhamento Y",
+            self._make_slider_control(
+                self.pan_slider,
+                self.pan_label,
+                formatter=lambda v: "Cima"
+                if v < 45
+                else ("Baixo" if v > 55 else "Centro"),
+            ),
         )
 
         self.pan_x_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.pan_x_slider.setRange(0, 100)
         self.pan_x_slider.setValue(50)
         self.pan_x_slider.setSingleStep(5)
-        self.pan_x_label = QLabel("Centro")
+        self.pan_x_label = SliderValueBadge("Centro")
         self.pan_x_slider.valueChanged.connect(self.update_pan_x_label)
         self.pan_x_slider.valueChanged.connect(self._on_setting_changed)
         self.pan_x_slider.sliderPressed.connect(self._cancel_framing_reset_anim)
         card_crop.add_widget_row(
             "Alinhamento X",
-            self._make_slider_control(self.pan_x_slider, self.pan_x_label),
+            self._make_slider_control(
+                self.pan_x_slider,
+                self.pan_x_label,
+                formatter=lambda v: "Esq."
+                if v < 45
+                else ("Dir." if v > 55 else "Centro"),
+            ),
+        )
+
+        self.rotation_combo = ModernComboBox()
+        self.rotation_combo.setFixedHeight(34)
+        for deg in SUPPORTED_ROTATIONS:
+            self.rotation_combo.addItem(f"{deg}°", deg)
+        self.rotation_combo.currentIndexChanged.connect(self._on_setting_changed)
+        card_crop.add_widget_row(
+            "Rotação da Câmera",
+            self.rotation_combo,
+            hint="Útil para câmeras verticais ou celular como webcam",
+        )
+
+        self.check_auto_framing = ToggleSwitch()
+        self.check_auto_framing.stateChanged.connect(self._on_setting_changed)
+        card_crop.add_toggle_row(
+            "Auto-enquadramento (Rosto)",
+            self.check_auto_framing,
+            "Mantém seu rosto centralizado automaticamente com zoom suave",
         )
 
         self.btn_reset_framing = HoverAnimatedButton(
@@ -1026,8 +1107,9 @@ class Launcher(QWidget):
 
         self.avatar_zoom_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.avatar_zoom_slider.setRange(100, 500)
+        self.avatar_zoom_slider.setSingleStep(10)
         self.avatar_zoom_slider.setValue(100)
-        self.avatar_zoom_label = QLabel("1.0x")
+        self.avatar_zoom_label = SliderValueBadge("1.0x")
         self.avatar_zoom_slider.valueChanged.connect(
             lambda v: self.avatar_zoom_label.setText(f"{v / 100:.1f}x")
         )
@@ -1036,7 +1118,11 @@ class Launcher(QWidget):
             self._cancel_avatar_framing_reset_anim
         )
         self.avatar_zoom_container = self._make_slider_control(
-            self.avatar_zoom_slider, self.avatar_zoom_label
+            self.avatar_zoom_slider,
+            self.avatar_zoom_label,
+            scale=100.0,
+            allow_float=True,
+            formatter=lambda v: f"{v / 100:.1f}x",
         )
         self._avatar_options_group.add_widget_row(
             "Zoom do Avatar", self.avatar_zoom_container
@@ -1046,14 +1132,18 @@ class Launcher(QWidget):
         self.avatar_pan_slider.setRange(0, 100)
         self.avatar_pan_slider.setValue(50)
         self.avatar_pan_slider.setSingleStep(5)
-        self.avatar_pan_label = QLabel("Centro")
+        self.avatar_pan_label = SliderValueBadge("Centro")
         self.avatar_pan_slider.valueChanged.connect(self.update_avatar_pan_label)
         self.avatar_pan_slider.valueChanged.connect(self._on_avatar_detail_changed)
         self.avatar_pan_slider.sliderPressed.connect(
             self._cancel_avatar_framing_reset_anim
         )
         self.avatar_pan_container = self._make_slider_control(
-            self.avatar_pan_slider, self.avatar_pan_label
+            self.avatar_pan_slider,
+            self.avatar_pan_label,
+            formatter=lambda v: "Cima"
+            if v < 45
+            else ("Baixo" if v > 55 else "Centro"),
         )
         self._avatar_options_group.add_widget_row(
             "Alinhamento Y", self.avatar_pan_container
@@ -1063,14 +1153,18 @@ class Launcher(QWidget):
         self.avatar_pan_x_slider.setRange(0, 100)
         self.avatar_pan_x_slider.setValue(50)
         self.avatar_pan_x_slider.setSingleStep(5)
-        self.avatar_pan_x_label = QLabel("Centro")
+        self.avatar_pan_x_label = SliderValueBadge("Centro")
         self.avatar_pan_x_slider.valueChanged.connect(self.update_avatar_pan_x_label)
         self.avatar_pan_x_slider.valueChanged.connect(self._on_avatar_detail_changed)
         self.avatar_pan_x_slider.sliderPressed.connect(
             self._cancel_avatar_framing_reset_anim
         )
         self.avatar_pan_x_container = self._make_slider_control(
-            self.avatar_pan_x_slider, self.avatar_pan_x_label
+            self.avatar_pan_x_slider,
+            self.avatar_pan_x_label,
+            formatter=lambda v: "Esq."
+            if v < 45
+            else ("Dir." if v > 55 else "Centro"),
         )
         self._avatar_options_group.add_widget_row(
             "Alinhamento X", self.avatar_pan_x_container
@@ -1236,12 +1330,51 @@ class Launcher(QWidget):
 
         self.card_avatar_bg.add_custom_widget(self._avatar_bg_group)
 
+        # Card 5: Modo PNGTuber e Avatares Animados (GIF/WebP)
+        self.card_avatar_pngtuber = SettingsCard("PNGTuber e Animação", "headphones")
+        self._avatar_pngtuber_group = FadeEnabledGroup()
+
+        (
+            self.avatar_talking_image_container,
+            self.avatar_talking_image_edit,
+            self.btn_avatar_talking_image,
+            self.btn_avatar_talking_clear,
+        ) = self._make_bg_image_control(
+            self.choose_avatar_talking_image, self.clear_avatar_talking_image
+        )
+        self._avatar_pngtuber_group.add_widget_row(
+            "Imagem ao Falar",
+            self.avatar_talking_image_container,
+            hint="Alterna automaticamente para esta imagem (ou GIF/WebP) quando sua voz é detectada",
+        )
+
+        self.check_avatar_pngtuber_bounce = ToggleSwitch()
+        self.check_avatar_pngtuber_bounce.setChecked(True)
+        self.check_avatar_pngtuber_bounce.stateChanged.connect(
+            self._on_avatar_detail_changed
+        )
+        self._avatar_pngtuber_group.add_toggle_row(
+            "Pulo suave ao falar",
+            self.check_avatar_pngtuber_bounce,
+            "Anima um leve salto no avatar ao começar a falar (estilo PNGTuber)",
+        )
+
+        self.avatar_pngtuber_hint = QLabel(
+            "Dica: avatares em GIF ou WebP animado reproduzem automaticamente no widget."
+        )
+        self.avatar_pngtuber_hint.setObjectName("FieldHint")
+        self.avatar_pngtuber_hint.setWordWrap(True)
+        self._avatar_pngtuber_group.add_custom_widget(self.avatar_pngtuber_hint)
+
+        self.card_avatar_pngtuber.add_custom_widget(self._avatar_pngtuber_group)
+
         return self._wrap_page(
             [
                 self.card_avatar_library,
                 self.card_avatar,
                 self.card_avatar_border,
                 self.card_avatar_bg,
+                self.card_avatar_pngtuber,
             ]
         )
 
@@ -1506,17 +1639,43 @@ class Launcher(QWidget):
         self.gradient_angle_slider.setRange(0, 360)
         self.gradient_angle_slider.setSingleStep(15)
         self.gradient_angle_slider.setValue(45)
-        self.gradient_angle_label = QLabel("45°")
+        self.gradient_angle_label = SliderValueBadge("45°")
         self.gradient_angle_slider.valueChanged.connect(
             lambda v: self.gradient_angle_label.setText(f"{v}°")
         )
         self.gradient_angle_slider.valueChanged.connect(self._on_setting_changed)
         self.gradient_angle_container = self._make_slider_control(
-            self.gradient_angle_slider, self.gradient_angle_label
+            self.gradient_angle_slider,
+            self.gradient_angle_label,
+            formatter=lambda v: f"{v}°",
         )
         self.card_border.add_widget_row(
             "Ângulo do Gradiente", self.gradient_angle_container
         )
+
+        self.check_border_grad_animate = ToggleSwitch()
+        self.check_border_grad_animate.setChecked(False)
+        self.check_border_grad_animate.stateChanged.connect(self._on_setting_changed)
+        self.card_border.add_toggle_row(
+            "Animar gradiente",
+            self.check_border_grad_animate,
+            "Rotaciona continuamente o gradiente da borda (efeito neon/RGB)",
+        )
+
+        self.grad_speed_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        self.grad_speed_slider.setRange(1, 10)
+        self.grad_speed_slider.setValue(2)
+        self.grad_speed_label = SliderValueBadge("2x")
+        self.grad_speed_slider.valueChanged.connect(
+            lambda v: self.grad_speed_label.setText(f"{v}x")
+        )
+        self.grad_speed_slider.valueChanged.connect(self._on_setting_changed)
+        self.grad_speed_container = self._make_slider_control(
+            self.grad_speed_slider,
+            self.grad_speed_label,
+            formatter=lambda v: f"{v}x",
+        )
+        self.card_border.add_widget_row("Velocidade do Giro", self.grad_speed_container)
 
         # Controles de cor do modo Sinalizador de Áudio
         (
@@ -1554,10 +1713,19 @@ class Launcher(QWidget):
             "Adiciona um halo luminoso suave ao detectar voz",
         )
 
+        self.check_audio_reactive_pulse = ToggleSwitch()
+        self.check_audio_reactive_pulse.setChecked(False)
+        self.check_audio_reactive_pulse.stateChanged.connect(self._on_setting_changed)
+        self.card_border.add_toggle_row(
+            "Pulso proporcional ao volume",
+            self.check_audio_reactive_pulse,
+            "Expande suavemente a borda e o brilho conforme a intensidade da voz",
+        )
+
         self.border_width_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.border_width_slider.setRange(2, 14)
         self.border_width_slider.setValue(6)
-        self.border_width_label = QLabel("6px")
+        self.border_width_label = SliderValueBadge("6px")
         self.border_width_slider.valueChanged.connect(
             lambda v: self.border_width_label.setText(f"{v}px")
         )
@@ -1565,7 +1733,9 @@ class Launcher(QWidget):
         self.card_border.add_widget_row(
             "Espessura",
             self._make_slider_control(
-                self.border_width_slider, self.border_width_label
+                self.border_width_slider,
+                self.border_width_label,
+                formatter=lambda v: f"{v}px",
             ),
         )
 
@@ -1575,7 +1745,7 @@ class Launcher(QWidget):
         self.corner_radius_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.corner_radius_slider.setRange(0, 60)
         self.corner_radius_slider.setValue(25)
-        self.corner_radius_label = QLabel("25px")
+        self.corner_radius_label = SliderValueBadge("25px")
         self.corner_radius_slider.valueChanged.connect(
             lambda v: self.corner_radius_label.setText(f"{v}px")
         )
@@ -1583,7 +1753,9 @@ class Launcher(QWidget):
         self.card_overlay_fx.add_widget_row(
             "Cantos Arredondados",
             self._make_slider_control(
-                self.corner_radius_slider, self.corner_radius_label
+                self.corner_radius_slider,
+                self.corner_radius_label,
+                formatter=lambda v: f"{v}px",
             ),
             hint="Aplicado nos formatos 1:1, 4:3, 16:9 e 9:16 (0px = cantos retos)",
         )
@@ -1600,7 +1772,7 @@ class Launcher(QWidget):
         self.widget_opacity_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.widget_opacity_slider.setRange(30, 100)
         self.widget_opacity_slider.setValue(100)
-        self.widget_opacity_label = QLabel("100%")
+        self.widget_opacity_label = SliderValueBadge("100%")
         self.widget_opacity_slider.valueChanged.connect(
             lambda v: self.widget_opacity_label.setText(f"{v}%")
         )
@@ -1608,21 +1780,27 @@ class Launcher(QWidget):
         self.card_overlay_fx.add_widget_row(
             "Opacidade do Widget",
             self._make_slider_control(
-                self.widget_opacity_slider, self.widget_opacity_label
+                self.widget_opacity_slider,
+                self.widget_opacity_label,
+                formatter=lambda v: f"{v}%",
             ),
         )
 
         self.ct_opacity_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.ct_opacity_slider.setRange(20, 100)
         self.ct_opacity_slider.setValue(65)
-        self.ct_opacity_label = QLabel("65%")
+        self.ct_opacity_label = SliderValueBadge("65%")
         self.ct_opacity_slider.valueChanged.connect(
             lambda v: self.ct_opacity_label.setText(f"{v}%")
         )
         self.ct_opacity_slider.valueChanged.connect(self._on_setting_changed)
         self.card_overlay_fx.add_widget_row(
             "Opacidade no Click-Through",
-            self._make_slider_control(self.ct_opacity_slider, self.ct_opacity_label),
+            self._make_slider_control(
+                self.ct_opacity_slider,
+                self.ct_opacity_label,
+                formatter=lambda v: f"{v}%",
+            ),
             hint="Transparência aplicada enquanto a posição estiver travada",
         )
 
@@ -1633,6 +1811,61 @@ class Launcher(QWidget):
             "Badge de microfone mudo",
             self.check_show_mute_badge,
             "Mostra ícone discreto no canto quando o microfone estiver mutado",
+        )
+
+        (
+            self.custom_mask_container,
+            self.custom_mask_edit,
+            self.btn_custom_mask,
+            self.btn_custom_mask_clear,
+        ) = self._make_bg_image_control(
+            self.choose_custom_mask_image, self.clear_custom_mask_image
+        )
+        self.card_overlay_fx.add_widget_row(
+            "Máscara PNG Personalizada",
+            self.custom_mask_container,
+            hint="Usada quando o formato estiver em 'Máscara Personalizada' (use PNG/WebP com transparência)",
+        )
+
+        # Card 2.5: Rótulo / Lower-Third
+        self.card_lower_third = SettingsCard("Rótulo / Lower-Third", "type")
+
+        self.check_lower_third = ToggleSwitch()
+        self.check_lower_third.setChecked(False)
+        self.check_lower_third.stateChanged.connect(self._on_setting_changed)
+        self.card_lower_third.add_toggle_row(
+            "Exibir rótulo inferior",
+            self.check_lower_third,
+            "Mostra uma faixa discreta com nome e cargo/@handle na base do widget",
+        )
+
+        self.lower_third_title_input = QLineEdit()
+        self.lower_third_title_input.setPlaceholderText("Ex.: Bruno Silva")
+        self.lower_third_title_input.setMaxLength(48)
+        self.lower_third_title_input.setFixedHeight(34)
+        self.lower_third_title_input.textChanged.connect(self._on_setting_changed)
+        self.card_lower_third.add_widget_row("Nome / Título", self.lower_third_title_input)
+
+        self.lower_third_subtitle_input = QLineEdit()
+        self.lower_third_subtitle_input.setPlaceholderText("Ex.: @pipcam · Live")
+        self.lower_third_subtitle_input.setMaxLength(60)
+        self.lower_third_subtitle_input.setFixedHeight(34)
+        self.lower_third_subtitle_input.textChanged.connect(self._on_setting_changed)
+        self.card_lower_third.add_widget_row(
+            "Subtítulo / @handle", self.lower_third_subtitle_input
+        )
+
+        (
+            self.lower_third_color_container,
+            self.lower_third_color_input,
+            self.btn_lower_third_color,
+        ) = self._make_compact_color_control(
+            "#0F1117",
+            "Cor de fundo da faixa do Lower-Third",
+            self._on_setting_changed,
+        )
+        self.card_lower_third.add_widget_row(
+            "Cor da Faixa", self.lower_third_color_container
         )
 
         # Card 3: Fundo Padrão de Avatares Transparentes
@@ -1705,40 +1938,52 @@ class Launcher(QWidget):
         self.brightness_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.brightness_slider.setRange(-50, 50)
         self.brightness_slider.setValue(0)
-        self.brightness_label = QLabel("0")
+        self.brightness_label = SliderValueBadge("0")
         self.brightness_slider.valueChanged.connect(
             lambda v: self.brightness_label.setText(f"{v:+d}" if v != 0 else "0")
         )
         self.brightness_slider.valueChanged.connect(self._on_setting_changed)
         self.card_image_adjustments.add_widget_row(
             "Brilho",
-            self._make_slider_control(self.brightness_slider, self.brightness_label),
+            self._make_slider_control(
+                self.brightness_slider,
+                self.brightness_label,
+                formatter=lambda v: f"{v:+d}" if v != 0 else "0",
+            ),
         )
 
         self.contrast_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.contrast_slider.setRange(50, 150)
         self.contrast_slider.setValue(100)
-        self.contrast_label = QLabel("100%")
+        self.contrast_label = SliderValueBadge("100%")
         self.contrast_slider.valueChanged.connect(
             lambda v: self.contrast_label.setText(f"{v}%")
         )
         self.contrast_slider.valueChanged.connect(self._on_setting_changed)
         self.card_image_adjustments.add_widget_row(
             "Contraste",
-            self._make_slider_control(self.contrast_slider, self.contrast_label),
+            self._make_slider_control(
+                self.contrast_slider,
+                self.contrast_label,
+                formatter=lambda v: f"{v}%",
+            ),
         )
 
         self.saturation_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.saturation_slider.setRange(0, 200)
         self.saturation_slider.setValue(100)
-        self.saturation_label = QLabel("100%")
+        self.saturation_label = SliderValueBadge("100%")
         self.saturation_slider.valueChanged.connect(
             lambda v: self.saturation_label.setText(f"{v}%")
         )
         self.saturation_slider.valueChanged.connect(self._on_setting_changed)
         self.card_image_adjustments.add_widget_row(
             "Saturação",
-            self._make_slider_control(self.saturation_slider, self.saturation_label),
+            self._make_slider_control(
+                self.saturation_slider,
+                self.saturation_label,
+                formatter=lambda v: f"{v}%",
+            ),
         )
 
         self.btn_reset_image_adjustments = HoverAnimatedButton(
@@ -1784,13 +2029,13 @@ class Launcher(QWidget):
         self.vbg_blur_slider.setRange(5, 55)
         self.vbg_blur_slider.setSingleStep(2)
         self.vbg_blur_slider.setValue(21)
-        self.vbg_blur_label = QLabel("21")
+        self.vbg_blur_label = SliderValueBadge("21")
         self.vbg_blur_slider.valueChanged.connect(
             lambda v: self.vbg_blur_label.setText(str(v))
         )
         self.vbg_blur_slider.valueChanged.connect(self._on_setting_changed)
         self.vbg_blur_container = self._make_slider_control(
-            self.vbg_blur_slider, self.vbg_blur_label
+            self.vbg_blur_slider, self.vbg_blur_label, formatter=str
         )
         self.card_virtual_bg.add_widget_row(
             "Intensidade do Blur", self.vbg_blur_container
@@ -1844,13 +2089,15 @@ class Launcher(QWidget):
         self.vbg_chroma_tol_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.vbg_chroma_tol_slider.setRange(5, 100)
         self.vbg_chroma_tol_slider.setValue(45)
-        self.vbg_chroma_tol_label = QLabel("45%")
+        self.vbg_chroma_tol_label = SliderValueBadge("45%")
         self.vbg_chroma_tol_slider.valueChanged.connect(
             lambda v: self.vbg_chroma_tol_label.setText(f"{v}%")
         )
         self.vbg_chroma_tol_slider.valueChanged.connect(self._on_setting_changed)
         self.vbg_chroma_tol_container = self._make_slider_control(
-            self.vbg_chroma_tol_slider, self.vbg_chroma_tol_label
+            self.vbg_chroma_tol_slider,
+            self.vbg_chroma_tol_label,
+            formatter=lambda v: f"{v}%",
         )
         self.card_virtual_bg.add_widget_row(
             "Tolerância Chroma", self.vbg_chroma_tol_container
@@ -1868,6 +2115,7 @@ class Launcher(QWidget):
                 self.card_presets,
                 self.card_border,
                 self.card_overlay_fx,
+                self.card_lower_third,
                 self.card_image_adjustments,
                 self.card_virtual_bg,
                 self.card_avatar_bg_global,
@@ -1925,7 +2173,7 @@ class Launcher(QWidget):
         self.audio_sensitivity_slider.setRange(5, 100)
         self.audio_sensitivity_slider.setSingleStep(5)
         self.audio_sensitivity_slider.setValue(20)
-        self.audio_sensitivity_label = QLabel("2.0x")
+        self.audio_sensitivity_label = SliderValueBadge("2.0x")
         self.audio_sensitivity_slider.valueChanged.connect(
             self.update_audio_sensitivity_label
         )
@@ -1934,20 +2182,26 @@ class Launcher(QWidget):
         card_audio.add_widget_row(
             "Sensibilidade",
             self._make_slider_control(
-                self.audio_sensitivity_slider, self.audio_sensitivity_label
+                self.audio_sensitivity_slider,
+                self.audio_sensitivity_label,
+                scale=10.0,
+                allow_float=True,
+                formatter=lambda v: f"{v / 10.0:.1f}x",
             ),
         )
 
         self.audio_threshold_slider = SmoothSlider(Qt.Orientation.Horizontal)
         self.audio_threshold_slider.setRange(1, 100)
         self.audio_threshold_slider.setValue(10)
-        self.audio_threshold_label = QLabel("10%")
+        self.audio_threshold_label = SliderValueBadge("10%")
         self.audio_threshold_slider.valueChanged.connect(self._on_threshold_changed)
         self.audio_threshold_slider.valueChanged.connect(self._on_setting_changed)
         card_audio.add_widget_row(
             "Noise Gate",
             self._make_slider_control(
-                self.audio_threshold_slider, self.audio_threshold_label
+                self.audio_threshold_slider,
+                self.audio_threshold_label,
+                formatter=lambda v: f"{v}%",
             ),
         )
 
@@ -2037,7 +2291,89 @@ class Launcher(QWidget):
             "Abre o widget automaticamente ao iniciar o aplicativo",
         )
 
-        return self._wrap_page([card_audio, card_sys])
+        self.check_freeze_brb_mode = ToggleSwitch()
+        self.check_freeze_brb_mode.stateChanged.connect(self._on_setting_changed)
+        card_sys.add_toggle_row(
+            "Modo 'Volto já' ao congelar (Alt+P)",
+            self.check_freeze_brb_mode,
+            "Desfoca o último frame com aviso 'Volto já' em vez de apenas congelar",
+        )
+
+        self.freeze_brb_text_input = QLineEdit("Volto já")
+        self.freeze_brb_text_input.setPlaceholderText("Volto já")
+        self.freeze_brb_text_input.setMaxLength(32)
+        self.freeze_brb_text_input.setFixedHeight(34)
+        self.freeze_brb_text_input.textChanged.connect(self._on_setting_changed)
+        card_sys.add_widget_row("Texto do 'Volto já'", self.freeze_brb_text_input)
+
+        self.check_exclude_capture = ToggleSwitch()
+        self.check_exclude_capture.stateChanged.connect(self._on_setting_changed)
+        card_sys.add_toggle_row(
+            "Ocultar da captura de tela",
+            self.check_exclude_capture,
+            "Impede que o widget apareça em gravações e compartilhamentos (Windows 10/11)",
+        )
+
+        # Card 3: Atualizações (GitHub Releases)
+        card_updates = SettingsCard("Atualizações", "download")
+
+        self.check_updates_on_start = ToggleSwitch()
+        self.check_updates_on_start.setChecked(True)
+        self.check_updates_on_start.stateChanged.connect(self._on_setting_changed)
+        card_updates.add_toggle_row(
+            "Verificar atualizações ao abrir",
+            self.check_updates_on_start,
+            "Consulta silenciosamente novas releases no GitHub ao iniciar o app",
+        )
+
+        upd_row = QWidget()
+        upd_lay = QHBoxLayout(upd_row)
+        upd_lay.setContentsMargins(0, 0, 0, 0)
+        upd_lay.setSpacing(8)
+
+        self.btn_check_updates = HoverAnimatedButton(
+            "Verificar agora",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            text_color=COLORS["text_primary"],
+            radius=8,
+        )
+        self.btn_check_updates.setFixedHeight(34)
+        self.btn_check_updates.setIcon(
+            get_icon("download", color=COLORS["text_primary"], size=14)
+        )
+        self.btn_check_updates.setIconSize(QSize(14, 14))
+        self.btn_check_updates.clicked.connect(
+            lambda: self.check_for_updates(silent=False)
+        )
+
+        self.btn_open_release = HoverAnimatedButton(
+            "Baixar atualização",
+            bg=COLORS["accent"],
+            hover_bg=COLORS["accent_hover"],
+            pressed_bg=COLORS["accent_pressed"],
+            border="#00000000",
+            text_color="#FFFFFF",
+            radius=8,
+        )
+        self.btn_open_release.setFixedHeight(34)
+        self.btn_open_release.clicked.connect(self._open_release_page)
+        self.btn_open_release.hide()
+
+        upd_lay.addWidget(self.btn_check_updates)
+        upd_lay.addWidget(self.btn_open_release)
+        upd_lay.addStretch()
+        card_updates.add_custom_widget(upd_row)
+
+        self.lbl_update_status = QLabel(f"Versão atual: v{APP_VERSION}")
+        self.lbl_update_status.setObjectName("FieldHint")
+        self.lbl_update_status.setWordWrap(True)
+        card_updates.add_custom_widget(self.lbl_update_status)
+
+        return self._wrap_page([card_audio, card_sys, card_updates])
 
     # ==========================================
     # Palco Lateral de Pré-visualização e CTAs
@@ -2474,15 +2810,23 @@ class Launcher(QWidget):
             self.color_2_input,
             self.border_style_combo,
             self.gradient_angle_slider,
+            self.check_border_grad_animate,
+            self.grad_speed_slider,
             self.border_mode_combo,
             self.audio_idle_color_input,
             self.audio_active_color_input,
             self.check_audio_glow,
+            self.check_audio_reactive_pulse,
             self.corner_radius_slider,
             self.check_drop_shadow,
             self.widget_opacity_slider,
             self.ct_opacity_slider,
             self.check_show_mute_badge,
+            self.custom_mask_edit,
+            self.check_lower_third,
+            self.lower_third_title_input,
+            self.lower_third_subtitle_input,
+            self.lower_third_color_input,
             self.avatar_bg_mode_combo,
             self.avatar_bg_color_input,
             self.avatar_bg_color_2_input,
@@ -2504,6 +2848,8 @@ class Launcher(QWidget):
             self.pan_slider,
             self.pan_x_slider,
             self.check_mirror,
+            self.rotation_combo,
+            self.check_auto_framing,
             self.check_show_border,
             self.border_width_slider,
             self.audio_sensitivity_slider,
@@ -2521,6 +2867,10 @@ class Launcher(QWidget):
             self.check_keep_cam_avatar,
             self.check_hotkey_focus_only,
             self.check_auto_start,
+            self.check_freeze_brb_mode,
+            self.freeze_brb_text_input,
+            self.check_exclude_capture,
+            self.check_updates_on_start,
             self.avatar_name_input,
             self.avatar_mode_combo,
             self.avatar_size_input,
@@ -2534,6 +2884,8 @@ class Launcher(QWidget):
             self.avatar_item_bg_color_input,
             self.avatar_item_bg_color_2_input,
             self.avatar_item_bg_image_edit,
+            self.avatar_talking_image_edit,
+            self.check_avatar_pngtuber_bounce,
         ):
             if rescan_devices or self.cam_combo.count() == 0:
                 self.populate_cameras()
@@ -2568,6 +2920,15 @@ class Launcher(QWidget):
             )
             self.gradient_angle_slider.setValue(g_angle)
             self.gradient_angle_label.setText(f"{g_angle}°")
+            self._preview_grad_angle = float(g_angle)
+            self.check_border_grad_animate.setChecked(
+                bool(self.all_configs.get("border_gradient_animate", False))
+            )
+            g_speed = max(
+                1, min(10, int(self.all_configs.get("border_gradient_speed", 2)))
+            )
+            self.grad_speed_slider.setValue(g_speed)
+            self.grad_speed_label.setText(f"{g_speed}x")
 
             self._set_compact_color_value(
                 self.audio_idle_color_input,
@@ -2581,6 +2942,9 @@ class Launcher(QWidget):
             )
             self.check_audio_glow.setChecked(
                 bool(self.all_configs.get("audio_glow", True))
+            )
+            self.check_audio_reactive_pulse.setChecked(
+                bool(self.all_configs.get("audio_reactive_pulse", False))
             )
 
             self.check_show_border.setChecked(
@@ -2606,6 +2970,27 @@ class Launcher(QWidget):
             self.ct_opacity_label.setText(f"{ct_op}%")
             self.check_show_mute_badge.setChecked(
                 bool(self.all_configs.get("show_mute_badge", True))
+            )
+            self._custom_mask_path = str(
+                self.all_configs.get("custom_mask_path", "") or ""
+            )
+            self.custom_mask_edit.setText(
+                os.path.basename(self._custom_mask_path)
+                if self._custom_mask_path
+                else ""
+            )
+            self.check_lower_third.setChecked(
+                bool(self.all_configs.get("lower_third_enabled", False))
+            )
+            self.lower_third_title_input.setText(
+                str(self.all_configs.get("lower_third_title", "") or "")
+            )
+            self.lower_third_subtitle_input.setText(
+                str(self.all_configs.get("lower_third_subtitle", "") or "")
+            )
+            self._set_compact_color_value(
+                self.lower_third_color_input,
+                str(self.all_configs.get("lower_third_color", "#0F1117") or "#0F1117"),
             )
 
             g_bg_mode = str(
@@ -2771,6 +3156,27 @@ class Launcher(QWidget):
             self.check_auto_start.setChecked(
                 bool(self.all_configs.get("auto_start_camera", False))
             )
+            saved_rot = int(self.all_configs.get("camera_rotation", 0))
+            rot_idx = self.rotation_combo.findData(
+                saved_rot if saved_rot in SUPPORTED_ROTATIONS else 0
+            )
+            if rot_idx != -1:
+                self.rotation_combo.setCurrentIndex(rot_idx)
+            self.check_auto_framing.setChecked(
+                bool(self.all_configs.get("auto_framing", False))
+            )
+            self.check_freeze_brb_mode.setChecked(
+                bool(self.all_configs.get("freeze_brb_mode", False))
+            )
+            self.freeze_brb_text_input.setText(
+                str(self.all_configs.get("freeze_brb_text", "Volto já") or "Volto já")
+            )
+            self.check_exclude_capture.setChecked(
+                bool(self.all_configs.get("exclude_from_capture", False))
+            )
+            self.check_updates_on_start.setChecked(
+                bool(self.all_configs.get("check_updates_on_start", True))
+            )
 
             audio_sensitivity = float(self.all_configs.get("audio_sensitivity", 2.0))
             sens_slider_val = max(5, min(100, round(audio_sensitivity * 10)))
@@ -2825,6 +3231,14 @@ class Launcher(QWidget):
         self.save_current_launcher_settings()
         self.restart_preview()
         self._sync_mic_preview_state()
+        self._sync_preview_grad_timer()
+        self._sync_preview_avatar_movie()
+        if (
+            self.check_updates_on_start.isChecked()
+            and self._update_worker is None
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            QTimer.singleShot(2500, lambda: self.check_for_updates(silent=True))
 
     def open_camera_filters(self):
         try:
@@ -2985,6 +3399,7 @@ class Launcher(QWidget):
         self._sync_open_pips()
 
     def _on_setting_changed(self, *_args):
+        self._update_border_style_visibility()
         self.save_current_launcher_settings()
         self._sync_live_preview_chrome()
         self._push_preview_params()
@@ -3222,6 +3637,8 @@ class Launcher(QWidget):
             self._avatar_border_group.finish_immediately()
         if hasattr(self, "_avatar_bg_group"):
             self._avatar_bg_group.finish_immediately()
+        if hasattr(self, "_avatar_pngtuber_group"):
+            self._avatar_pngtuber_group.finish_immediately()
         if hasattr(self, "_widget_details_group"):
             self._widget_details_group.finish_immediately()
         if 0 <= index < len(self._page_headers):
@@ -3340,6 +3757,7 @@ class Launcher(QWidget):
         self.card_border.set_row_visible(self.audio_idle_color_container, is_audio)
         self.card_border.set_row_visible(self.audio_active_color_container, is_audio)
         self.card_border.set_row_visible(self.check_audio_glow, is_audio)
+        self.card_border.set_row_visible(self.check_audio_reactive_pulse, is_audio)
         self._update_border_style_visibility()
         if hasattr(self, "avatar_gallery"):
             self.avatar_gallery.refresh_global_border(
@@ -3356,6 +3774,12 @@ class Launcher(QWidget):
         )
         self.card_border.set_row_visible(self.color_2_container, is_grad)
         self.card_border.set_row_visible(self.gradient_angle_container, is_grad)
+        self.card_border.set_row_visible(self.check_border_grad_animate, is_grad)
+        self.card_border.set_row_visible(
+            self.grad_speed_container,
+            is_grad and self.check_border_grad_animate.isChecked(),
+        )
+        self._sync_preview_grad_timer()
 
     def _update_global_avatar_bg_controls(self):
         mode = self.avatar_bg_mode_combo.currentText()
@@ -3542,6 +3966,136 @@ class Launcher(QWidget):
         self._virtual_bg_image_path = ""
         self.vbg_image_edit.setText("")
         self._on_setting_changed()
+
+    def choose_custom_mask_image(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher Máscara PNG Personalizada",
+            "",
+            "Masks (*.png *.webp)",
+        )
+        if not file_path:
+            return
+        copied = AvatarManager.import_custom_mask(file_path)
+        if not copied:
+            return
+        self._custom_mask_path = copied
+        self.custom_mask_edit.setText(os.path.basename(copied))
+        self._on_setting_changed()
+
+    def clear_custom_mask_image(self):
+        if not self._custom_mask_path:
+            return
+        self._custom_mask_path = ""
+        self._cached_mask_path = ""
+        self._cached_mask_pixmap = None
+        self.custom_mask_edit.setText("")
+        self._on_setting_changed()
+
+    def choose_avatar_talking_image(self):
+        if not self._selected_avatar_id:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher Imagem ao Falar (PNGTuber)",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.gif)",
+        )
+        if not file_path:
+            return
+        copied = AvatarManager.import_talking_image(
+            self.all_configs,
+            self._selected_avatar_id,
+            file_path,
+            avatar_dir=self._resolve_avatar_dir(),
+        )
+        if not copied:
+            return
+        self._avatar_talking_path = copied
+        self.avatar_talking_image_edit.setText(os.path.basename(copied))
+        self._on_avatar_detail_changed()
+
+    def clear_avatar_talking_image(self):
+        if not self._avatar_talking_path:
+            return
+        self._avatar_talking_path = ""
+        self.avatar_talking_image_edit.setText("")
+        self._on_avatar_detail_changed()
+
+    def _effective_preview_custom_mask(self) -> QPixmap | None:
+        if not self._custom_mask_path:
+            return None
+        if self._custom_mask_path != self._cached_mask_path:
+            self._cached_mask_path = self._custom_mask_path
+            if os.path.isfile(self._custom_mask_path):
+                loaded = QPixmap(self._custom_mask_path)
+                self._cached_mask_pixmap = loaded if not loaded.isNull() else None
+            else:
+                self._cached_mask_pixmap = None
+        return self._cached_mask_pixmap
+
+    def _effective_preview_grad_angle(self) -> int:
+        if (
+            self.check_border_grad_animate.isChecked()
+            and self._get_effective_preview_border_style() == BORDER_STYLE_GRADIENT
+        ):
+            return int(self._preview_grad_angle) % 360
+        return int(self.gradient_angle_slider.value()) % 360
+
+    def _sync_preview_grad_timer(self):
+        should_run = (
+            self.isVisible()
+            and self.check_show_border.isChecked()
+            and self._get_effective_preview_border_style() == BORDER_STYLE_GRADIENT
+            and self.check_border_grad_animate.isChecked()
+        )
+        if should_run:
+            if not self._preview_grad_timer.isActive():
+                self._preview_grad_timer.start()
+        elif self._preview_grad_timer.isActive():
+            self._preview_grad_timer.stop()
+
+    def _on_preview_grad_tick(self):
+        if not self.isVisible():
+            self._preview_grad_timer.stop()
+            return
+        self._preview_grad_angle = (
+            self._preview_grad_angle + self.grad_speed_slider.value() * 2.0
+        ) % 360.0
+        self._redraw_preview_now()
+
+    def check_for_updates(self, silent: bool = False):
+        """Inicia verificação assíncrona de novas releases no GitHub."""
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if not silent:
+            self.lbl_update_status.setText("Verificando atualizações...")
+            self.btn_check_updates.setEnabled(False)
+        worker = UpdateCheckerWorker(current_version=APP_VERSION, parent=self)
+        worker.update_available.connect(self._on_update_available)
+        worker.check_finished.connect(
+            lambda has_upd, msg, s=silent: self._on_update_check_finished(
+                has_upd, msg, s
+            )
+        )
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_available(self, latest_version: str, release_url: str, _notes: str):
+        self._latest_release_url = release_url
+        self.lbl_update_status.setText(
+            f"Nova versão disponível: {latest_version} (atual: v{APP_VERSION})"
+        )
+        self.btn_open_release.show()
+
+    def _on_update_check_finished(self, has_update: bool, message: str, silent: bool):
+        self.btn_check_updates.setEnabled(True)
+        if not has_update and not silent:
+            self.lbl_update_status.setText(message)
+
+    def _open_release_page(self):
+        if self._latest_release_url:
+            QDesktopServices.openUrl(QUrl(self._latest_release_url))
 
     def _cancel_framing_reset_anim(self):
         if self._framing_reset_anim is not None:
@@ -3785,6 +4339,8 @@ class Launcher(QWidget):
                 or "#5B7CFA"
             )
             av_bg_img = avatar.get("bg_image", "")
+            av_talking = avatar.get("talking_path", "")
+            av_bounce = bool(avatar.get("pngtuber_bounce", True))
         else:
             name = ""
             av_mode = str(self.all_configs.get("avatar_mode", "") or "")
@@ -3811,6 +4367,8 @@ class Launcher(QWidget):
                 or "#5B7CFA"
             )
             av_bg_img = str(self.all_configs.get("avatar_item_bg_image", "") or "")
+            av_talking = str(self.all_configs.get("avatar_talking_path", "") or "")
+            av_bounce = bool(self.all_configs.get("avatar_pngtuber_bounce", True))
 
         self.avatar_name_input.setText(name)
         self.avatar_mode_combo.setCurrentText(avatar_mode_to_ui_label(av_mode))
@@ -3837,6 +4395,11 @@ class Launcher(QWidget):
         self.avatar_item_bg_image_edit.setText(
             os.path.basename(av_bg_img) if av_bg_img else ""
         )
+        self._avatar_talking_path = av_talking
+        self.avatar_talking_image_edit.setText(
+            os.path.basename(av_talking) if av_talking else ""
+        )
+        self.check_avatar_pngtuber_bounce.setChecked(av_bounce)
 
     def _sync_preview_avatar_combo(self):
         if not hasattr(self, "preview_avatar_combo"):
@@ -4009,6 +4572,7 @@ class Launcher(QWidget):
         self._avatar_options_group.set_enabled_animated(has_avatar, animate=do_anim)
         self._avatar_border_group.set_enabled_animated(has_avatar, animate=do_anim)
         self._avatar_bg_group.set_enabled_animated(has_avatar, animate=do_anim)
+        self._avatar_pngtuber_group.set_enabled_animated(has_avatar, animate=do_anim)
         self.btn_remove_avatar.setEnabled(has_avatar)
         self.btn_preview_avatar.setEnabled(has_avatar)
         self.check_use_avatar.setEnabled(has_avatar)
@@ -4018,14 +4582,65 @@ class Launcher(QWidget):
             else "Adicione pelo menos um avatar na aba Avatares para ativar"
         )
 
+    def _stop_preview_avatar_movie(self):
+        if self._cached_avatar_movie is not None:
+            try:
+                self._cached_avatar_movie.stop()
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    def _sync_preview_avatar_movie(self):
+        movie = self._cached_avatar_movie
+        if movie is None:
+            return
+        should_play = self.isVisible() and self.btn_preview_avatar.isChecked()
+        if should_play:
+            if movie.state() != QMovie.MovieState.Running:
+                movie.start()
+        elif movie.state() == QMovie.MovieState.Running:
+            movie.stop()
+
+    def _on_preview_avatar_movie_frame(self, _frame_number: int = 0):
+        movie = self._cached_avatar_movie
+        if movie is None or not self.isVisible() or not self.btn_preview_avatar.isChecked():
+            return
+        pix = movie.currentPixmap()
+        if not pix.isNull():
+            self._cached_avatar_pixmap = pix
+            self._cached_avatar_render_key = None
+            self._redraw_preview_now()
+
     def _load_cached_avatar(self, path: str):
         path = (path or "").strip()
         if path == self._cached_avatar_path and self._cached_avatar_pixmap is not None:
+            self._sync_preview_avatar_movie()
             return
+        if self._cached_avatar_movie is not None:
+            try:
+                self._cached_avatar_movie.stop()
+                self._cached_avatar_movie.frameChanged.disconnect(
+                    self._on_preview_avatar_movie_frame
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
+            self._cached_avatar_movie = None
         self._cached_avatar_path = path
         self._cached_avatar_render_key = None
         self._cached_avatar_rendered = None
         if path and os.path.exists(path):
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".gif", ".webp"):
+                movie = QMovie(path, parent=self)
+                if movie.isValid() and (movie.frameCount() > 1 or ext == ".gif"):
+                    movie.setCacheMode(QMovie.CacheMode.CacheAll)
+                    movie.jumpToFrame(0)
+                    first_pix = movie.currentPixmap()
+                    if not first_pix.isNull():
+                        movie.frameChanged.connect(self._on_preview_avatar_movie_frame)
+                        self._cached_avatar_movie = movie
+                        self._cached_avatar_pixmap = first_pix
+                        self._sync_preview_avatar_movie()
+                        return
             pix = QPixmap(path)
             self._cached_avatar_pixmap = pix if not pix.isNull() else None
         else:
@@ -4037,7 +4652,7 @@ class Launcher(QWidget):
             self,
             "Adicionar Avatares",
             "",
-            "Images (*.png *.jpg *.jpeg *.webp)",
+            "Images (*.png *.jpg *.jpeg *.webp *.gif)",
         )
         if file_paths:
             self._import_avatar_files(file_paths)
@@ -4076,6 +4691,8 @@ class Launcher(QWidget):
             self.avatar_item_bg_color_input,
             self.avatar_item_bg_color_2_input,
             self.avatar_item_bg_image_edit,
+            self.avatar_talking_image_edit,
+            self.check_avatar_pngtuber_bounce,
         ):
             self._populate_avatar_editor_fields(selected)
             if self._cached_avatar_pixmap is not None:
@@ -4127,6 +4744,8 @@ class Launcher(QWidget):
             self.avatar_item_bg_color_input,
             self.avatar_item_bg_color_2_input,
             self.avatar_item_bg_image_edit,
+            self.avatar_talking_image_edit,
+            self.check_avatar_pngtuber_bounce,
         ):
             self._populate_avatar_editor_fields(selected)
             if self._cached_avatar_pixmap is not None:
@@ -4179,6 +4798,8 @@ class Launcher(QWidget):
             self.avatar_item_bg_color_input,
             self.avatar_item_bg_color_2_input,
             self.avatar_item_bg_image_edit,
+            self.avatar_talking_image_edit,
+            self.check_avatar_pngtuber_bounce,
         ):
             if selected is None:
                 self.btn_preview_avatar.setChecked(False)
@@ -4243,6 +4864,8 @@ class Launcher(QWidget):
                 bg_color=av_bg_c1,
                 bg_color_2=av_bg_c2,
                 bg_image=av_bg_img,
+                talking_path=self._avatar_talking_path,
+                pngtuber_bounce=self.check_avatar_pngtuber_bounce.isChecked(),
             )
             if updated is not None:
                 self.avatar_gallery.update_tile(
@@ -4330,8 +4953,12 @@ class Launcher(QWidget):
                 "pan_x": self.pan_x_slider.value(),
                 "pan_y": self.pan_slider.value(),
                 "mirror_video": self.check_mirror.isChecked(),
+                "camera_rotation": int(self.rotation_combo.currentData() or 0),
+                "auto_framing": self.check_auto_framing.isChecked(),
                 "use_avatar": self.btn_preview_avatar.isChecked(),
                 "selected_avatar_id": self._selected_avatar_id,
+                "avatar_talking_path": self._avatar_talking_path,
+                "avatar_pngtuber_bounce": self.check_avatar_pngtuber_bounce.isChecked(),
                 "avatar_mode": self._current_avatar_mode(),
                 "avatar_size": self._current_avatar_size(),
                 "avatar_zoom": self.avatar_zoom_slider.value(),
@@ -4350,17 +4977,26 @@ class Launcher(QWidget):
                 "border_color": self.color_input.text().strip() or "#5B7CFA",
                 "border_color_2": self.color_2_input.text().strip() or "#A855F7",
                 "border_gradient_angle": self.gradient_angle_slider.value(),
+                "border_gradient_animate": self.check_border_grad_animate.isChecked(),
+                "border_gradient_speed": self.grad_speed_slider.value(),
                 "border_width": self.border_width_slider.value(),
                 "audio_idle_color": self.audio_idle_color_input.text().strip()
                 or "#2d2d2d",
                 "audio_active_color": self.audio_active_color_input.text().strip()
                 or "#2ecc71",
                 "audio_glow": self.check_audio_glow.isChecked(),
+                "audio_reactive_pulse": self.check_audio_reactive_pulse.isChecked(),
                 "corner_radius": self.corner_radius_slider.value(),
                 "drop_shadow": self.check_drop_shadow.isChecked(),
                 "widget_opacity": self.widget_opacity_slider.value(),
                 "click_through_opacity": self.ct_opacity_slider.value(),
                 "show_mute_badge": self.check_show_mute_badge.isChecked(),
+                "lower_third_enabled": self.check_lower_third.isChecked(),
+                "lower_third_title": self.lower_third_title_input.text().strip(),
+                "lower_third_subtitle": self.lower_third_subtitle_input.text().strip(),
+                "lower_third_color": self.lower_third_color_input.text().strip()
+                or "#0F1117",
+                "custom_mask_path": self._custom_mask_path,
                 "avatar_bg_mode": self.avatar_bg_mode_combo.currentText(),
                 "avatar_bg_color": self.avatar_bg_color_input.text().strip()
                 or "#161A24",
@@ -4386,6 +5022,10 @@ class Launcher(QWidget):
                 "snap_to_edges": self.check_snap_edges.isChecked(),
                 "keep_within_screen": self.check_keep_within_screen.isChecked(),
                 "keep_camera_on_avatar": self.check_keep_cam_avatar.isChecked(),
+                "freeze_brb_mode": self.check_freeze_brb_mode.isChecked(),
+                "freeze_brb_text": self.freeze_brb_text_input.text().strip()
+                or "Volto já",
+                "exclude_from_capture": self.check_exclude_capture.isChecked(),
             }
         )
 
@@ -4582,6 +5222,8 @@ class Launcher(QWidget):
                 widgets, self._selected_widget_id, dirty_id=dirty_id
             )
         self._sync_preview_widget_combo()
+        if self.tray_icon is not None:
+            self.tray_icon.update_widget_presets(widgets, self._selected_widget_id)
 
         if hasattr(self, "widget_name_input"):
             with block_signals(self.widget_name_input):
@@ -4747,6 +5389,19 @@ class Launcher(QWidget):
             self.check_snap_edges,
             self.check_keep_within_screen,
             self.check_keep_cam_avatar,
+            self.rotation_combo,
+            self.check_auto_framing,
+            self.check_border_grad_animate,
+            self.grad_speed_slider,
+            self.check_audio_reactive_pulse,
+            self.custom_mask_edit,
+            self.check_lower_third,
+            self.lower_third_title_input,
+            self.lower_third_subtitle_input,
+            self.lower_third_color_input,
+            self.check_freeze_brb_mode,
+            self.freeze_brb_text_input,
+            self.check_exclude_capture,
         ):
             saved_cam = s["camera_name"]
             if saved_cam:
@@ -4769,6 +5424,10 @@ class Launcher(QWidget):
             self.update_pan_x_label(s["pan_x"])
             self.update_pan_label(s["pan_y"])
             self.check_mirror.setChecked(s["mirror_video"])
+            rot_idx = self.rotation_combo.findData(s["camera_rotation"])
+            if rot_idx != -1:
+                self.rotation_combo.setCurrentIndex(rot_idx)
+            self.check_auto_framing.setChecked(s["auto_framing"])
 
             # Aparência global
             self.border_mode_combo.setCurrentText(s["border_mode"])
@@ -4779,6 +5438,10 @@ class Launcher(QWidget):
             self._set_compact_color_value(self.color_2_input, s["border_color_2"])
             self.gradient_angle_slider.setValue(s["border_gradient_angle"])
             self.gradient_angle_label.setText(f"{s['border_gradient_angle']}°")
+            self._preview_grad_angle = float(s["border_gradient_angle"])
+            self.check_border_grad_animate.setChecked(s["border_gradient_animate"])
+            self.grad_speed_slider.setValue(s["border_gradient_speed"])
+            self.grad_speed_label.setText(f"{s['border_gradient_speed']}x")
             self.border_width_slider.setValue(s["border_width"])
             self.border_width_label.setText(f"{s['border_width']}px")
 
@@ -4789,6 +5452,7 @@ class Launcher(QWidget):
                 self.audio_active_color_input, s["audio_active_color"]
             )
             self.check_audio_glow.setChecked(s["audio_glow"])
+            self.check_audio_reactive_pulse.setChecked(s["audio_reactive_pulse"])
 
             self.corner_radius_slider.setValue(s["corner_radius"])
             self.corner_radius_label.setText(f"{s['corner_radius']}px")
@@ -4798,6 +5462,18 @@ class Launcher(QWidget):
             self.ct_opacity_slider.setValue(s["click_through_opacity"])
             self.ct_opacity_label.setText(f"{s['click_through_opacity']}%")
             self.check_show_mute_badge.setChecked(s["show_mute_badge"])
+            self._custom_mask_path = s["custom_mask_path"]
+            self.custom_mask_edit.setText(
+                os.path.basename(self._custom_mask_path)
+                if self._custom_mask_path
+                else ""
+            )
+            self.check_lower_third.setChecked(s["lower_third_enabled"])
+            self.lower_third_title_input.setText(s["lower_third_title"])
+            self.lower_third_subtitle_input.setText(s["lower_third_subtitle"])
+            self._set_compact_color_value(
+                self.lower_third_color_input, s["lower_third_color"]
+            )
 
             self.avatar_bg_mode_combo.setCurrentText(s["avatar_bg_mode"])
             self._set_compact_color_value(
@@ -4853,6 +5529,9 @@ class Launcher(QWidget):
             self.check_snap_edges.setChecked(s["snap_to_edges"])
             self.check_keep_within_screen.setChecked(s["keep_within_screen"])
             self.check_keep_cam_avatar.setChecked(s["keep_camera_on_avatar"])
+            self.check_freeze_brb_mode.setChecked(s["freeze_brb_mode"])
+            self.freeze_brb_text_input.setText(s["freeze_brb_text"])
+            self.check_exclude_capture.setChecked(s["exclude_from_capture"])
 
             # Avatar (aplica avatar específico e overrides quando o widget usa avatar)
             if s["use_avatar"]:
@@ -4875,6 +5554,8 @@ class Launcher(QWidget):
                         bg_color=s["avatar_item_bg_color"],
                         bg_color_2=s["avatar_item_bg_color_2"],
                         bg_image=s["avatar_item_bg_image"],
+                        talking_path=s["avatar_talking_path"],
+                        pngtuber_bounce=s["avatar_pngtuber_bounce"],
                     )
                     self._selected_avatar_id = target_av["id"]
                     self._load_cached_avatar(target_av["path"])
@@ -4943,6 +5624,11 @@ class Launcher(QWidget):
                 updated, is_selected=True, is_dirty=self._widget_is_dirty
             )
             self._sync_preview_widget_combo()
+            if self.tray_icon is not None:
+                self.tray_icon.update_widget_presets(
+                    WidgetManager.get_widgets(self.all_configs),
+                    self._selected_widget_id,
+                )
             self._update_widget_save_button_state()
             self.config_manager.request_save()
 
@@ -5087,6 +5773,8 @@ class Launcher(QWidget):
             "border_color_2": self.color_2_input.text().strip() or "#A855F7",
             "border_style": self.border_style_combo.currentText(),
             "border_gradient_angle": self.gradient_angle_slider.value(),
+            "border_gradient_animate": self.check_border_grad_animate.isChecked(),
+            "border_gradient_speed": self.grad_speed_slider.value(),
             "border_mode": self.border_mode_combo.currentText(),
             "border_width": self.border_width_slider.value(),
             "show_border": self.check_show_border.isChecked(),
@@ -5095,11 +5783,18 @@ class Launcher(QWidget):
             "audio_active_color": self.audio_active_color_input.text().strip()
             or "#2ecc71",
             "audio_glow": self.check_audio_glow.isChecked(),
+            "audio_reactive_pulse": self.check_audio_reactive_pulse.isChecked(),
             "corner_radius": self.corner_radius_slider.value(),
             "drop_shadow": self.check_drop_shadow.isChecked(),
             "widget_opacity": self.widget_opacity_slider.value(),
             "click_through_opacity": self.ct_opacity_slider.value(),
             "show_mute_badge": self.check_show_mute_badge.isChecked(),
+            "lower_third_enabled": self.check_lower_third.isChecked(),
+            "lower_third_title": self.lower_third_title_input.text().strip(),
+            "lower_third_subtitle": self.lower_third_subtitle_input.text().strip(),
+            "lower_third_color": self.lower_third_color_input.text().strip()
+            or "#0F1117",
+            "custom_mask_path": self._custom_mask_path,
             "avatar_bg_mode": self.avatar_bg_mode_combo.currentText(),
             "avatar_bg_color": self.avatar_bg_color_input.text().strip() or "#161A24",
             "avatar_bg_color_2": self.avatar_bg_color_2_input.text().strip()
@@ -5119,7 +5814,11 @@ class Launcher(QWidget):
             or "#00ff00",
             "virtual_bg_chroma_tolerance": self.vbg_chroma_tol_slider.value(),
             "mirror_video": self.check_mirror.isChecked(),
+            "camera_rotation": int(self.rotation_combo.currentData() or 0),
+            "auto_framing": self.check_auto_framing.isChecked(),
             "avatar_path": self._current_avatar_path(),
+            "avatar_talking_path": self._avatar_talking_path,
+            "avatar_pngtuber_bounce": self.check_avatar_pngtuber_bounce.isChecked(),
             "selected_avatar_id": self._selected_avatar_id,
             "avatars": AvatarManager.get_avatars(self.all_configs),
             "sync_avatar_to_active_widget": self.check_sync_avatar_live.isChecked(),
@@ -5155,6 +5854,10 @@ class Launcher(QWidget):
             "keep_camera_on_avatar": self.check_keep_cam_avatar.isChecked(),
             "hotkey_focus_only": self.check_hotkey_focus_only.isChecked(),
             "auto_start_camera": self.check_auto_start.isChecked(),
+            "freeze_brb_mode": self.check_freeze_brb_mode.isChecked(),
+            "freeze_brb_text": self.freeze_brb_text_input.text().strip() or "Volto já",
+            "exclude_from_capture": self.check_exclude_capture.isChecked(),
+            "check_updates_on_start": self.check_updates_on_start.isChecked(),
             "audio_sensitivity": self.audio_sensitivity_slider.value() / 10.0,
             "audio_threshold": self.mic_level_threshold,
             "hotkeys": self.all_configs.get("hotkeys", DEFAULT_HOTKEYS),
@@ -5206,6 +5909,8 @@ class Launcher(QWidget):
         if not self.check_sync_avatar_live.isChecked():
             for key in (
                 "avatar_path",
+                "avatar_talking_path",
+                "avatar_pngtuber_bounce",
                 "selected_avatar_id",
                 "avatars",
                 "use_avatar",
@@ -5334,14 +6039,9 @@ class Launcher(QWidget):
         return ""
 
     def _reserve_preview_effect_pad(self) -> bool:
-        return bool(
-            self.check_drop_shadow.isChecked()
-            or (
-                self.check_audio_glow.isChecked()
-                and self._get_effective_preview_border_mode()
-                == AVATAR_BORDER_MODE_AUDIO
-            )
-        )
+        # Reserva padding externo constante na pré-visualização para evitar que o widget
+        # mude de tamanho ao marcar/desmarcar 'Brilho ao falar (Glow)' ou 'Sombra projetada'
+        return True
 
     def _get_effective_preview_avatar_bg(self) -> tuple[str, str, str, QPixmap | None, str]:
         item_mode = self._current_avatar_bg_mode()
@@ -5455,6 +6155,8 @@ class Launcher(QWidget):
             vbg_image=self._virtual_bg_image_path,
             vbg_chroma_color=self.vbg_chroma_color_input.text().strip() or "#00ff00",
             vbg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
+            rotation=int(self.rotation_combo.currentData() or 0),
+            auto_framing=self.check_auto_framing.isChecked(),
         )
 
     def stop_preview(self):
@@ -5500,6 +6202,8 @@ class Launcher(QWidget):
                 vbg_chroma_color=self.vbg_chroma_color_input.text().strip()
                 or "#00ff00",
                 vbg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
+                rotation=int(self.rotation_combo.currentData() or 0),
+                auto_framing=self.check_auto_framing.isChecked(),
             )
             self.preview_worker.frame_ready.connect(self._on_preview_frame_ready)
             self.preview_worker.status_changed.connect(self._on_preview_status_changed)
@@ -5547,7 +6251,7 @@ class Launcher(QWidget):
             corner_radius=self.corner_radius_slider.value(),
             border_style=self._get_effective_preview_border_style(),
             border_color_2=self.color_2_input.text().strip() or "#A855F7",
-            border_gradient_angle=self.gradient_angle_slider.value(),
+            border_gradient_angle=self._effective_preview_grad_angle(),
             drop_shadow=self.check_drop_shadow.isChecked(),
             glow_color=self._get_effective_preview_glow_color(),
             reserve_effect_pad=self._reserve_preview_effect_pad(),
@@ -5555,6 +6259,11 @@ class Launcher(QWidget):
                 self.check_show_mute_badge.isChecked()
                 and self.check_mic_muted.isChecked()
             ),
+            lower_third_enabled=self.check_lower_third.isChecked(),
+            lower_third_title=self.lower_third_title_input.text().strip(),
+            lower_third_subtitle=self.lower_third_subtitle_input.text().strip(),
+            lower_third_color=self.lower_third_color_input.text().strip() or "#0F1117",
+            custom_mask_pixmap=self._effective_preview_custom_mask(),
         )
         self.preview_label.setText("")
         self.preview_label.setPixmap(self._apply_preview_opacity(pixmap))
@@ -5566,13 +6275,14 @@ class Launcher(QWidget):
         avatar_path = self._current_avatar_path()
         if avatar_path != self._cached_avatar_path:
             self._load_cached_avatar(avatar_path)
+        self._sync_preview_avatar_movie()
 
         if use_avatar and self._cached_avatar_pixmap is not None:
             self._set_status_pill("● AVATAR", COLORS["accent"])
             border_color = self._get_effective_preview_border_color()
             border_style = self._get_effective_preview_border_style()
             border_color_2 = self.color_2_input.text().strip() or "#A855F7"
-            grad_angle = self.gradient_angle_slider.value()
+            grad_angle = self._effective_preview_grad_angle()
             border_width = max(2.0, self.border_width_slider.value() * 0.75)
             show_border = self.check_show_border.isChecked()
             corner_radius = self.corner_radius_slider.value()
@@ -5583,6 +6293,11 @@ class Launcher(QWidget):
                 self.check_show_mute_badge.isChecked()
                 and self.check_mic_muted.isChecked()
             )
+            lt_on = self.check_lower_third.isChecked()
+            lt_title = self.lower_third_title_input.text().strip()
+            lt_sub = self.lower_third_subtitle_input.text().strip()
+            lt_col = self.lower_third_color_input.text().strip() or "#0F1117"
+            mask_pix = self._effective_preview_custom_mask()
             widget_op = self.widget_opacity_slider.value()
             bg_mode, bg_c1, bg_c2, bg_pix, bg_img_key = (
                 self._get_effective_preview_avatar_bg()
@@ -5612,6 +6327,11 @@ class Launcher(QWidget):
                 glow_color,
                 reserve_pad,
                 mute_badge,
+                lt_on,
+                lt_title,
+                lt_sub,
+                lt_col,
+                self._custom_mask_path,
                 widget_op,
                 bg_mode,
                 bg_c1,
@@ -5651,6 +6371,11 @@ class Launcher(QWidget):
                     bg_color_2=bg_c2,
                     bg_pixmap=bg_pix,
                     show_mute_badge=mute_badge,
+                    lower_third_enabled=lt_on,
+                    lower_third_title=lt_title,
+                    lower_third_subtitle=lt_sub,
+                    lower_third_color=lt_col,
+                    custom_mask_pixmap=mask_pix,
                 )
                 self._cached_avatar_rendered = self._apply_preview_opacity(rendered)
                 self._cached_avatar_render_key = render_key
@@ -5680,6 +6405,14 @@ class Launcher(QWidget):
         QTimer.singleShot(0, self._apply_saved_window_geometry)
         self.restart_preview()
         self._sync_mic_preview_state()
+        self._sync_preview_grad_timer()
+        self._sync_preview_avatar_movie()
+        if (
+            self.check_updates_on_start.isChecked()
+            and self._update_worker is None
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            QTimer.singleShot(2500, lambda: self.check_for_updates(silent=True))
 
     def _apply_saved_window_geometry(self):
         """Reaplica estado (normal/maximizado), tamanho e posição exatos após o Qt exibir a janela."""
@@ -5710,6 +6443,8 @@ class Launcher(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._preview_grad_timer.stop()
+        self._stop_preview_avatar_movie()
         self._save_launcher_position()
         self.stop_preview()
         self._stop_mic_preview()
@@ -5917,7 +6652,32 @@ class Launcher(QWidget):
                 pass
         self._sync_active_pips_ui()
 
+    def _tray_apply_widget_preset(self, widget_id: str):
+        """Aplica um preset da Biblioteca de Widgets diretamente a partir do System Tray."""
+        if widget_id:
+            self.apply_widget_preset(widget_id)
+
+    def cycle_next_widget_preset(self) -> str:
+        """Alterna ciclicamente para o próximo preset salvo na Biblioteca de Widgets."""
+        widgets = WidgetManager.get_widgets(self.all_configs)
+        if not widgets:
+            return ""
+        ids = [str(w.get("id", "")) for w in widgets if w.get("id")]
+        if not ids:
+            return ""
+        if self._selected_widget_id in ids:
+            next_idx = (ids.index(self._selected_widget_id) + 1) % len(ids)
+        else:
+            next_idx = 0
+        next_id = ids[next_idx]
+        self.apply_widget_preset(next_id)
+        return next_id
+
     def quit_application(self):
+        self._preview_grad_timer.stop()
+        self._stop_preview_avatar_movie()
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(500)
         for pip in list(self.active_pips):
             try:
                 pip.close()
@@ -5982,6 +6742,8 @@ class Launcher(QWidget):
             self.pan_slider,
             self.pan_x_slider,
             self.check_mirror,
+            self.rotation_combo,
+            self.check_auto_framing,
             self.check_show_border,
             self.border_width_slider,
             self.btn_preview_avatar,
@@ -6154,6 +6916,8 @@ class Launcher(QWidget):
             pan_y=self.pan_slider.value(),
             border_color=self.color_input.text().strip() or "#5B7CFA",
             avatar_path=self._current_avatar_path(),
+            avatar_talking_path=self._avatar_talking_path,
+            avatar_pngtuber_bounce=self.check_avatar_pngtuber_bounce.isChecked(),
             avatar_id=self._selected_avatar_id,
             use_avatar_default=use_avatar_default,
             border_mode=self.border_mode_combo.currentText(),
@@ -6174,15 +6938,23 @@ class Launcher(QWidget):
             border_style=self.border_style_combo.currentText(),
             border_color_2=self.color_2_input.text().strip() or "#A855F7",
             border_gradient_angle=self.gradient_angle_slider.value(),
+            border_gradient_animate=self.check_border_grad_animate.isChecked(),
+            border_gradient_speed=self.grad_speed_slider.value(),
             audio_idle_color=self.audio_idle_color_input.text().strip() or "#2d2d2d",
             audio_active_color=self.audio_active_color_input.text().strip()
             or "#2ecc71",
             audio_glow=self.check_audio_glow.isChecked(),
+            audio_reactive_pulse=self.check_audio_reactive_pulse.isChecked(),
             corner_radius=self.corner_radius_slider.value(),
             drop_shadow=self.check_drop_shadow.isChecked(),
             widget_opacity=self.widget_opacity_slider.value(),
             click_through_opacity=self.ct_opacity_slider.value(),
             show_mute_badge=self.check_show_mute_badge.isChecked(),
+            lower_third_enabled=self.check_lower_third.isChecked(),
+            lower_third_title=self.lower_third_title_input.text().strip(),
+            lower_third_subtitle=self.lower_third_subtitle_input.text().strip(),
+            lower_third_color=self.lower_third_color_input.text().strip() or "#0F1117",
+            custom_mask_path=self._custom_mask_path,
             avatar_bg_mode=self.avatar_bg_mode_combo.currentText(),
             avatar_bg_color=self.avatar_bg_color_input.text().strip() or "#161A24",
             avatar_bg_color_2=self.avatar_bg_color_2_input.text().strip() or "#5B7CFA",
@@ -6205,6 +6977,11 @@ class Launcher(QWidget):
             or "#00ff00",
             virtual_bg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
             mirror_video=self.check_mirror.isChecked(),
+            camera_rotation=int(self.rotation_combo.currentData() or 0),
+            auto_framing=self.check_auto_framing.isChecked(),
+            freeze_brb_mode=self.check_freeze_brb_mode.isChecked(),
+            freeze_brb_text=self.freeze_brb_text_input.text().strip() or "Volto já",
+            exclude_from_capture=self.check_exclude_capture.isChecked(),
             snap_to_edges=self.check_snap_edges.isChecked(),
             keep_within_screen=self.check_keep_within_screen.isChecked(),
             click_through=False,

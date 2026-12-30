@@ -10,7 +10,12 @@ from classes.core.background_processor import (
     VirtualBackgroundProcessor,
 )
 from classes.core.device_manager import DeviceManager
-from classes.core.video_processor import VIDEO_FILTER_NATURAL, process_frame
+from classes.core.face_tracker import FaceTracker
+from classes.core.video_processor import (
+    VIDEO_FILTER_NATURAL,
+    process_frame,
+    rotate_frame,
+)
 from utils.logger import get_logger
 
 logger = get_logger("camera_worker")
@@ -49,6 +54,8 @@ class CameraWorker(QThread):
         vbg_image: str = "",
         vbg_chroma_color: str = "#00ff00",
         vbg_chroma_tolerance: int = 45,
+        rotation: int = 0,
+        auto_framing: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -75,7 +82,10 @@ class CameraWorker(QThread):
         self._vbg_image = str(vbg_image or "")
         self._vbg_chroma_color = str(vbg_chroma_color or "#00ff00")
         self._vbg_chroma_tolerance = int(vbg_chroma_tolerance)
+        self._rotation = int(rotation) if int(rotation) in (0, 90, 180, 270) else 0
+        self._auto_framing = bool(auto_framing)
         self._bg_processor = VirtualBackgroundProcessor()
+        self._face_tracker = FaceTracker()
         self._fps = max(5, min(60, int(fps)))
         self._paused = False
         self._release_on_pause = False
@@ -106,6 +116,8 @@ class CameraWorker(QThread):
         vbg_image: str | None = None,
         vbg_chroma_color: str | None = None,
         vbg_chroma_tolerance: int | None = None,
+        rotation: int | None = None,
+        auto_framing: bool | None = None,
     ):
         """Atualiza parâmetros de recorte/renderização de forma thread-safe."""
         with self._lock:
@@ -145,6 +157,14 @@ class CameraWorker(QThread):
                 self._vbg_chroma_color = str(vbg_chroma_color)
             if vbg_chroma_tolerance is not None:
                 self._vbg_chroma_tolerance = int(vbg_chroma_tolerance)
+            if rotation is not None:
+                rot_int = int(rotation)
+                self._rotation = rot_int if rot_int in (0, 90, 180, 270) else 0
+            if auto_framing is not None:
+                new_af = bool(auto_framing)
+                if new_af != self._auto_framing:
+                    self._auto_framing = new_af
+                    self._face_tracker.reset(self._pan_x, self._pan_y)
 
     def switch_camera(self, new_cam_index: int):
         """Solicita troca segura de câmera dentro da thread do worker."""
@@ -252,6 +272,8 @@ class CameraWorker(QThread):
                     vbg_image = self._vbg_image
                     vbg_chroma_color = self._vbg_chroma_color
                     vbg_chroma_tolerance = self._vbg_chroma_tolerance
+                    rotation = self._rotation
+                    auto_framing = self._auto_framing
 
                 # Troca de câmera solicitada
                 if pending_idx is not None:
@@ -363,11 +385,22 @@ class CameraWorker(QThread):
                     self._dropped_frames += 1
                 else:
                     self._dropped_frames = 0
+                    work_frame = (
+                        rotate_frame(frame, rotation) if rotation else frame
+                    )
+                    eff_zoom = zoom
+                    eff_pan_x = pan_x
+                    eff_pan_y = pan_y
+                    if auto_framing:
+                        eff_zoom = max(zoom, 130)
+                        eff_pan_x, eff_pan_y = self._face_tracker.update(
+                            work_frame, pan_x, pan_y, zoom=eff_zoom
+                        )
                     qimage = process_frame(
-                        frame,
-                        zoom,
-                        pan_x,
-                        pan_y,
+                        work_frame,
+                        eff_zoom,
+                        eff_pan_x,
+                        eff_pan_y,
                         target_w,
                         target_h,
                         mirror=mirror,

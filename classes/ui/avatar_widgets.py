@@ -439,7 +439,7 @@ class _EmptyAvatarDropZone(QFrame):
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         sub = QLabel(
-            "Clique aqui para adicionar fotos ou arraste imagens (PNG, JPG, WebP)"
+            "Clique aqui para adicionar fotos ou arraste imagens (PNG, JPG, WebP, GIF)"
         )
         sub.setObjectName("FieldHint")
         sub.setWordWrap(True)

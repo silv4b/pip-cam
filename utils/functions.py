@@ -32,7 +32,10 @@ CONFIG_FILE = os.path.join(BASE_DIR, "pip_config.json")
 AVATAR_DIR = os.path.join(BASE_DIR, "avatars")
 BACKGROUND_DIR = os.path.join(BASE_DIR, "backgrounds")
 WIDGET_THUMB_DIR = os.path.join(BASE_DIR, "widget_thumbs")
+CUSTOM_MASK_DIR = os.path.join(BASE_DIR, "masks")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
+
+APP_VERSION = "2.0.0"
 
 
 # ==========================================
@@ -128,6 +131,9 @@ DEFAULT_HOTKEYS = {
     "toggle_border_mode": "alt+d",
     "toggle_border_visibility": "alt+b",
     "toggle_click_through": "alt+l",
+    "next_widget_preset": "alt+w",
+    "cycle_corner": "alt+q",
+    "toggle_freeze": "alt+p",
 }
 
 DEFAULT_CONFIGS = {
@@ -135,17 +141,25 @@ DEFAULT_CONFIGS = {
     "border_color_2": "#A855F7",
     "border_style": "Sólida",
     "border_gradient_angle": 45,
+    "border_gradient_animate": False,
+    "border_gradient_speed": 2,
     "border_mode": "Cor Sólida",
     "border_width": 6,
     "show_border": True,
     "audio_idle_color": "#2d2d2d",
     "audio_active_color": "#2ecc71",
     "audio_glow": True,
+    "audio_reactive_pulse": False,
     "corner_radius": 25,
     "drop_shadow": False,
     "widget_opacity": 100,
     "click_through_opacity": 65,
     "show_mute_badge": True,
+    "lower_third_enabled": False,
+    "lower_third_title": "",
+    "lower_third_subtitle": "",
+    "lower_third_color": "#0F1117",
+    "custom_mask_path": "",
     "avatar_bg_mode": "Transparente",
     "avatar_bg_color": "#161A24",
     "avatar_bg_color_2": "#5B7CFA",
@@ -163,10 +177,18 @@ DEFAULT_CONFIGS = {
     "virtual_bg_chroma_color": "#00ff00",
     "virtual_bg_chroma_tolerance": 45,
     "mirror_video": True,
+    "camera_rotation": 0,
+    "auto_framing": False,
+    "freeze_brb_mode": False,
+    "freeze_brb_text": "Volto já",
+    "exclude_from_capture": False,
+    "check_updates_on_start": True,
     "last_mode": "Círculo",
     "last_camera_name": "",
     "use_avatar": False,
     "avatar_path": "",
+    "avatar_talking_path": "",
+    "avatar_pngtuber_bounce": True,
     "avatar_zoom": 100,
     "avatar_pan_x": 50,
     "avatar_pan_y": 50,
@@ -388,6 +410,77 @@ def clamp_rect_to_screens(x, y, width, height, screens=None):
     clamped_x = max(min_x, min(int(x), max_x))
     clamped_y = max(min_y, min(int(y), max_y))
     return clamped_x, clamped_y
+
+
+CORNER_ORDER = ("top_left", "top_right", "bottom_right", "bottom_left")
+
+
+def get_screen_corner_pos(x, y, width, height, corner, margin=12, screens=None):
+    """
+    Calcula a posição (cx, cy) para encaixar o widget em um dos 4 cantos da área útil
+    (respeitando a barra de tarefas) do monitor onde o widget se encontra.
+    """
+    target = _find_target_screen(x, y, width, height, screens=screens)
+    if target is None:
+        return int(x), int(y)
+
+    geo = target.availableGeometry()
+    w = max(1, int(width))
+    h = max(1, int(height))
+    m = max(0, int(margin))
+
+    left_x = geo.x() + min(m, max(0, geo.width() - w))
+    right_x = geo.x() + max(0, geo.width() - w - m)
+    top_y = geo.y() + min(m, max(0, geo.height() - h))
+    bottom_y = geo.y() + max(0, geo.height() - h - m)
+
+    coords = {
+        "top_left": (left_x, top_y),
+        "top_right": (right_x, top_y),
+        "bottom_right": (right_x, bottom_y),
+        "bottom_left": (left_x, bottom_y),
+    }
+    return coords.get(str(corner), (left_x, top_y))
+
+
+def get_next_corner_pos(x, y, width, height, margin=12, screens=None):
+    """
+    Identifica o canto mais próximo da posição atual e retorna (corner_name, nx, ny)
+    para o próximo canto no sentido horário.
+    """
+    positions = {
+        c: get_screen_corner_pos(x, y, width, height, c, margin=margin, screens=screens)
+        for c in CORNER_ORDER
+    }
+    closest = min(
+        CORNER_ORDER,
+        key=lambda c: (positions[c][0] - int(x)) ** 2 + (positions[c][1] - int(y)) ** 2,
+    )
+    next_idx = (CORNER_ORDER.index(closest) + 1) % len(CORNER_ORDER)
+    next_corner = CORNER_ORDER[next_idx]
+    nx, ny = positions[next_corner]
+    return next_corner, nx, ny
+
+
+def set_window_exclude_from_capture(hwnd: int, exclude: bool) -> bool:
+    """
+    Aplica/remove WDA_EXCLUDEFROMCAPTURE (0x11) na janela via Win32 SetWindowDisplayAffinity
+    para ocultá-la de gravações e compartilhamentos de tela no Windows 10 2004+/11.
+    Retorna True se aplicado com sucesso; False em outras plataformas ou em caso de erro.
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        import ctypes
+
+        wda_none = 0x00000000
+        wda_exclude_from_capture = 0x00000011
+        affinity = wda_exclude_from_capture if exclude else wda_none
+        result = ctypes.windll.user32.SetWindowDisplayAffinity(int(hwnd), affinity)
+        return bool(result)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Falha ao aplicar SetWindowDisplayAffinity: %s", e)
+        return False
 
 
 def get_valid_window_pos(saved_x, saved_y, width, height, screens=None):

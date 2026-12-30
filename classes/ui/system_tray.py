@@ -17,6 +17,7 @@ class SystemTrayIcon(QSystemTrayIcon):
     toggle_mic_requested = pyqtSignal()
     toggle_click_through_requested = pyqtSignal()
     close_widgets_requested = pyqtSignal()
+    widget_preset_requested = pyqtSignal(str)
 
     def __init__(self, icon_path, parent=None):
         """
@@ -42,6 +43,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.toggle_click_through_action = self._menu.addAction(
             "Travar Posição (Alt+L)"
         )
+        self.widgets_menu = QMenu("Widgets Salvos", self._menu)
+        self._menu.addMenu(self.widgets_menu)
+        self.update_widget_presets([])
         self.close_widgets_action = self._menu.addAction("Fechar Câmera(s)")
         self._menu.addSeparator()
         self.quit_action = self._menu.addAction("Sair")
@@ -73,6 +77,29 @@ class SystemTrayIcon(QSystemTrayIcon):
 
         # Um clique simples no ícone também restaura o Setup
         self.activated.connect(self._on_activated)
+
+    def update_widget_presets(
+        self, widgets: list[dict], selected_id: str = ""
+    ) -> None:
+        """Popula o submenu 'Widgets Salvos' da bandeja com os presets da Biblioteca."""
+        self.widgets_menu.clear()
+        if not widgets:
+            empty_act = self.widgets_menu.addAction("Nenhum widget salvo")
+            if empty_act is not None:
+                empty_act.setEnabled(False)
+            return
+        for w in widgets:
+            wid = str(w.get("id", "") or "")
+            name = str(w.get("name", "Widget") or "Widget")
+            act = self.widgets_menu.addAction(name)
+            if act is not None:
+                act.setCheckable(True)
+                act.setChecked(bool(selected_id and wid == selected_id))
+                act.triggered.connect(
+                    lambda _checked=False, target_id=wid: (
+                        self.widget_preset_requested.emit(target_id)
+                    )
+                )
 
     def set_click_through_state(self, locked: bool, hotkey_display: str = ""):
         """Atualiza o rótulo da ação na bandeja conforme o estado de travamento."""

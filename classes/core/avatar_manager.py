@@ -8,7 +8,7 @@ from utils.logger import get_logger
 
 logger = get_logger("avatar_manager")
 
-VALID_AVATAR_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+VALID_AVATAR_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 AVATAR_MODE_DEFAULT = ""
 AVATAR_MODE_DEFAULT_LABEL = "Padrão (Câmera)"
@@ -156,11 +156,15 @@ def normalize_avatar(entry: dict) -> dict:
     bg_color = str(raw.get("bg_color", "") or "").strip()
     bg_color_2 = str(raw.get("bg_color_2", "") or "").strip()
     bg_image = str(raw.get("bg_image", "") or "").strip()
+    talking_path = str(raw.get("talking_path", "") or "").strip()
+    pngtuber_bounce = bool(raw.get("pngtuber_bounce", True))
 
     return {
         "id": avatar_id,
         "name": name,
         "path": path,
+        "talking_path": talking_path,
+        "pngtuber_bounce": pngtuber_bounce,
         "zoom": zoom,
         "pan_x": pan_x,
         "pan_y": pan_y,
@@ -181,6 +185,8 @@ def _sync_flat_keys_from_avatar(configs: dict, avatar: dict | None) -> None:
     if avatar is None:
         return
     configs["avatar_path"] = avatar["path"]
+    configs["avatar_talking_path"] = avatar.get("talking_path", "")
+    configs["avatar_pngtuber_bounce"] = bool(avatar.get("pngtuber_bounce", True))
     configs["avatar_zoom"] = avatar["zoom"]
     configs["avatar_pan_x"] = avatar["pan_x"]
     configs["avatar_pan_y"] = avatar["pan_y"]
@@ -468,6 +474,8 @@ class AvatarManager:
                     "bg_color",
                     "bg_color_2",
                     "bg_image",
+                    "talking_path",
+                    "pngtuber_bounce",
                 ):
                     if key in updates:
                         merged[key] = updates[key]
@@ -498,23 +506,36 @@ class AvatarManager:
             return False
 
         removed = avatars.pop(target_idx)
-        removed_path = removed.get("path", "")
+        removed_paths = [
+            p
+            for p in (removed.get("path", ""), removed.get("talking_path", ""))
+            if p and os.path.isfile(p)
+        ]
 
-        if delete_file and removed_path and os.path.isfile(removed_path):
-            still_referenced = any(
-                _norm_path(a.get("path", "")) == _norm_path(removed_path)
-                for a in avatars
-            )
+        if delete_file and removed_paths:
             target_dir = os.path.abspath(cls._resolve_avatar_dir(avatar_dir))
-            try:
-                common = os.path.commonpath([os.path.abspath(removed_path), target_dir])
-            except ValueError:
-                common = ""
-            if not still_referenced and _norm_path(common) == _norm_path(target_dir):
+            for removed_path in removed_paths:
+                still_referenced = any(
+                    _norm_path(a.get("path", "")) == _norm_path(removed_path)
+                    or _norm_path(a.get("talking_path", ""))
+                    == _norm_path(removed_path)
+                    for a in avatars
+                )
                 try:
-                    os.remove(removed_path)
-                except OSError as e:
-                    logger.warning("Não foi possível remover arquivo de avatar: %s", e)
+                    common = os.path.commonpath(
+                        [os.path.abspath(removed_path), target_dir]
+                    )
+                except ValueError:
+                    common = ""
+                if not still_referenced and _norm_path(common) == _norm_path(
+                    target_dir
+                ):
+                    try:
+                        os.remove(removed_path)
+                    except OSError as e:
+                        logger.warning(
+                            "Não foi possível remover arquivo de avatar: %s", e
+                        )
 
         if configs.get("selected_avatar_id") == avatar_id:
             if avatars:
@@ -525,6 +546,8 @@ class AvatarManager:
             else:
                 configs["selected_avatar_id"] = ""
                 configs["avatar_path"] = ""
+                configs["avatar_talking_path"] = ""
+                configs["avatar_pngtuber_bounce"] = True
                 configs["use_avatar"] = False
                 configs["avatar_zoom"] = 100
                 configs["avatar_pan_x"] = 50
@@ -540,6 +563,55 @@ class AvatarManager:
                 configs["avatar_item_bg_image"] = ""
 
         return True
+
+    @classmethod
+    def import_talking_image(
+        cls,
+        configs: dict,
+        avatar_id: str,
+        source_path: str,
+        *,
+        avatar_dir: str | None = None,
+    ) -> str:
+        """Importa a imagem secundária (falando) para modo PNGTuber de um avatar."""
+        source_path = (source_path or "").strip()
+        if not source_path or not os.path.isfile(source_path):
+            return ""
+        ext = os.path.splitext(source_path)[1].lower()
+        if ext not in VALID_AVATAR_EXTENSIONS:
+            return ""
+        if cls.get_avatar(configs, avatar_id) is None:
+            return ""
+        target_dir = cls._resolve_avatar_dir(avatar_dir)
+        try:
+            dest_path = cls._copy_to_avatar_dir(
+                source_path, f"talk_{uuid.uuid4().hex[:8]}", target_dir
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error("Erro ao copiar imagem PNGTuber '%s': %s", source_path, e)
+            return ""
+        cls.update_avatar(configs, avatar_id, talking_path=dest_path)
+        return dest_path
+
+    @classmethod
+    def import_custom_mask(
+        cls, source_path: str, *, mask_dir: str | None = None
+    ) -> str:
+        """Copia uma máscara PNG personalizada para CUSTOM_MASK_DIR e retorna o caminho."""
+        source_path = (source_path or "").strip()
+        if not source_path or not os.path.isfile(source_path):
+            return ""
+        ext = os.path.splitext(source_path)[1].lower()
+        if ext not in {".png", ".webp"}:
+            return ""
+        target_dir = mask_dir if mask_dir is not None else uf.CUSTOM_MASK_DIR
+        try:
+            return cls._copy_to_avatar_dir(
+                source_path, f"mask_{uuid.uuid4().hex[:8]}", target_dir
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error("Erro ao copiar máscara personalizada '%s': %s", source_path, e)
+            return ""
 
     @classmethod
     def import_background_image(

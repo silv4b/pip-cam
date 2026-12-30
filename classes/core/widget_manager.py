@@ -87,10 +87,18 @@ def normalize_widget_settings(raw: dict | None) -> dict:
     pan_x = _clamp_int(src.get("pan_x", 50), 0, 100, 50)
     pan_y = _clamp_int(src.get("pan_y", 50), 0, 100, 50)
     mirror_video = bool(src.get("mirror_video", True))
+    raw_rot = src.get("camera_rotation", 0)
+    try:
+        camera_rotation = int(raw_rot) if int(raw_rot) in (0, 90, 180, 270) else 0
+    except (ValueError, TypeError):
+        camera_rotation = 0
+    auto_framing = bool(src.get("auto_framing", False))
     camera_name = str(src.get("camera_name", "") or "").strip()
 
     use_avatar = bool(src.get("use_avatar", False))
     selected_avatar_id = str(src.get("selected_avatar_id", "") or "").strip()
+    avatar_talking_path = str(src.get("avatar_talking_path", "") or "").strip()
+    avatar_pngtuber_bounce = bool(src.get("avatar_pngtuber_bounce", True))
     avatar_mode = str(src.get("avatar_mode", "") or "").strip()
     if avatar_mode not in SUPPORTED_MODES:
         avatar_mode = AVATAR_MODE_DEFAULT
@@ -137,6 +145,8 @@ def normalize_widget_settings(raw: dict | None) -> dict:
     border_color = _norm_color(src.get("border_color", "#5b7cfa"), "#5b7cfa")
     border_color_2 = _norm_color(src.get("border_color_2", "#a855f7"), "#a855f7")
     border_gradient_angle = _clamp_int(src.get("border_gradient_angle", 45), 0, 360, 45)
+    border_gradient_animate = bool(src.get("border_gradient_animate", False))
+    border_gradient_speed = _clamp_int(src.get("border_gradient_speed", 2), 1, 10, 2)
     border_width = _clamp_int(src.get("border_width", 6), 2, 14, 6)
 
     audio_idle_color = _norm_color(src.get("audio_idle_color", "#2d2d2d"), "#2d2d2d")
@@ -144,6 +154,7 @@ def normalize_widget_settings(raw: dict | None) -> dict:
         src.get("audio_active_color", "#2ecc71"), "#2ecc71"
     )
     audio_glow = bool(src.get("audio_glow", True))
+    audio_reactive_pulse = bool(src.get("audio_reactive_pulse", False))
 
     corner_radius = _clamp_int(src.get("corner_radius", 25), 0, 60, 25)
     drop_shadow = bool(src.get("drop_shadow", False))
@@ -152,6 +163,11 @@ def normalize_widget_settings(raw: dict | None) -> dict:
         src.get("click_through_opacity", 65), 20, 100, 65
     )
     show_mute_badge = bool(src.get("show_mute_badge", True))
+    lower_third_enabled = bool(src.get("lower_third_enabled", False))
+    lower_third_title = str(src.get("lower_third_title", "") or "").strip()
+    lower_third_subtitle = str(src.get("lower_third_subtitle", "") or "").strip()
+    lower_third_color = _norm_color(src.get("lower_third_color", "#0f1117"), "#0f1117")
+    custom_mask_path = str(src.get("custom_mask_path", "") or "").strip()
 
     avatar_bg_mode = str(
         src.get("avatar_bg_mode", AVATAR_BG_MODE_TRANSPARENT)
@@ -200,6 +216,9 @@ def normalize_widget_settings(raw: dict | None) -> dict:
     snap_to_edges = bool(src.get("snap_to_edges", True))
     keep_within_screen = bool(src.get("keep_within_screen", True))
     keep_camera_on_avatar = bool(src.get("keep_camera_on_avatar", False))
+    freeze_brb_mode = bool(src.get("freeze_brb_mode", False))
+    freeze_brb_text = str(src.get("freeze_brb_text", "Volto já") or "Volto já").strip()
+    exclude_from_capture = bool(src.get("exclude_from_capture", False))
 
     return {
         "camera_name": camera_name,
@@ -209,8 +228,12 @@ def normalize_widget_settings(raw: dict | None) -> dict:
         "pan_x": pan_x,
         "pan_y": pan_y,
         "mirror_video": mirror_video,
+        "camera_rotation": camera_rotation,
+        "auto_framing": auto_framing,
         "use_avatar": use_avatar,
         "selected_avatar_id": selected_avatar_id,
+        "avatar_talking_path": avatar_talking_path,
+        "avatar_pngtuber_bounce": avatar_pngtuber_bounce,
         "avatar_mode": avatar_mode,
         "avatar_size": avatar_size,
         "avatar_zoom": avatar_zoom,
@@ -229,15 +252,23 @@ def normalize_widget_settings(raw: dict | None) -> dict:
         "border_color": border_color,
         "border_color_2": border_color_2,
         "border_gradient_angle": border_gradient_angle,
+        "border_gradient_animate": border_gradient_animate,
+        "border_gradient_speed": border_gradient_speed,
         "border_width": border_width,
         "audio_idle_color": audio_idle_color,
         "audio_active_color": audio_active_color,
         "audio_glow": audio_glow,
+        "audio_reactive_pulse": audio_reactive_pulse,
         "corner_radius": corner_radius,
         "drop_shadow": drop_shadow,
         "widget_opacity": widget_opacity,
         "click_through_opacity": click_through_opacity,
         "show_mute_badge": show_mute_badge,
+        "lower_third_enabled": lower_third_enabled,
+        "lower_third_title": lower_third_title,
+        "lower_third_subtitle": lower_third_subtitle,
+        "lower_third_color": lower_third_color,
+        "custom_mask_path": custom_mask_path,
         "avatar_bg_mode": avatar_bg_mode,
         "avatar_bg_color": avatar_bg_color,
         "avatar_bg_color_2": avatar_bg_color_2,
@@ -259,6 +290,9 @@ def normalize_widget_settings(raw: dict | None) -> dict:
         "snap_to_edges": snap_to_edges,
         "keep_within_screen": keep_within_screen,
         "keep_camera_on_avatar": keep_camera_on_avatar,
+        "freeze_brb_mode": freeze_brb_mode,
+        "freeze_brb_text": freeze_brb_text,
+        "exclude_from_capture": exclude_from_capture,
     }
 
 
@@ -279,6 +313,8 @@ def normalize_widget(entry: dict | None) -> dict:
 
 _AVATAR_DETAIL_KEYS = {
     "selected_avatar_id",
+    "avatar_talking_path",
+    "avatar_pngtuber_bounce",
     "avatar_mode",
     "avatar_size",
     "avatar_zoom",

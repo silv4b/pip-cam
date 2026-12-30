@@ -321,7 +321,7 @@ class FloatingToolbar(QWidget):
         - Formatos retangulares (1:1, 4:3, 16:9, 9:16): modo compacto 3 linhas apenas quando w < 170
         """
         min_dim = min(widget_w, widget_h)
-        is_circle = mode == "Círculo"
+        is_circle = mode in ("Círculo", "Hexágono")
         if is_circle:
             compact_3rows = min_dim < 200
             if compact_3rows:

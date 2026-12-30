@@ -27,6 +27,9 @@ HOTKEY_LABELS = [
     ("toggle_border_mode", "Modo da Borda (Sólida / Áudio)"),
     ("toggle_border_visibility", "Exibir / Ocultar Borda"),
     ("toggle_click_through", "Travar Posição (Click-Through)"),
+    ("next_widget_preset", "Próximo Widget da Biblioteca"),
+    ("cycle_corner", "Mover para o Próximo Canto"),
+    ("toggle_freeze", "Congelar Câmera / Modo Volto Já"),
     ("resize_up", "Aumentar Tamanho (+20px)"),
     ("resize_down", "Diminuir Tamanho (-20px)"),
 ]

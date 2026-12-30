@@ -7,6 +7,8 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QFont,
+    QFontMetrics,
     QImage,
     QLinearGradient,
     QPainter,
@@ -18,13 +20,27 @@ from PyQt6.QtGui import (
 
 from classes.ui.icons import get_svg_pixmap
 
+MODE_CIRCLE = "Círculo"
+MODE_SQUARE = "1:1 (Quadrado)"
+MODE_SQUIRCLE = "Squircle"
+MODE_HEXAGON = "Hexágono"
+MODE_4_3 = "4:3 (Retângulo)"
+MODE_16_9 = "16:9 (Widescreen)"
+MODE_9_16 = "9:16 (Vertical)"
+MODE_CUSTOM_MASK = "Máscara Personalizada"
+
 SUPPORTED_MODES = [
-    "Círculo",
-    "1:1 (Quadrado)",
-    "4:3 (Retângulo)",
-    "16:9 (Widescreen)",
-    "9:16 (Vertical)",
+    MODE_CIRCLE,
+    MODE_SQUARE,
+    MODE_SQUIRCLE,
+    MODE_HEXAGON,
+    MODE_4_3,
+    MODE_16_9,
+    MODE_9_16,
+    MODE_CUSTOM_MASK,
 ]
+
+SUPPORTED_ROTATIONS = (0, 90, 180, 270)
 
 BORDER_STYLE_SOLID = "Sólida"
 BORDER_STYLE_GRADIENT = "Gradiente"
@@ -180,8 +196,56 @@ def _get_mask_path(
     draw_w = max(1.0, target_w - 2 * clip_margin)
     draw_h = max(1.0, target_h - 2 * clip_margin)
 
-    if mode == "Círculo":
+    if mode == MODE_CIRCLE:
         path.addEllipse(clip_margin, clip_margin, draw_w, draw_h)
+    elif mode == MODE_SQUIRCLE:
+        # Superelipse suave (estilo macOS/iOS squircle) com curvas de Bézier cúbicas
+        x0 = clip_margin
+        y0 = clip_margin
+        x1 = clip_margin + draw_w
+        y1 = clip_margin + draw_h
+        mx = x0 + draw_w / 2.0
+        my = y0 + draw_h / 2.0
+        kx = draw_w * 0.44
+        ky = draw_h * 0.44
+        path.moveTo(mx, y0)
+        path.cubicTo(mx + kx, y0, x1, my - ky, x1, my)
+        path.cubicTo(x1, my + ky, mx + kx, y1, mx, y1)
+        path.cubicTo(mx - kx, y1, x0, my + ky, x0, my)
+        path.cubicTo(x0, my - ky, mx - kx, y0, mx, y0)
+        path.closeSubpath()
+    elif mode == MODE_HEXAGON:
+        # Hexágono regular com vértices levemente arredondados
+        cx = clip_margin + draw_w / 2.0
+        cy = clip_margin + draw_h / 2.0
+        rx = draw_w / 2.0
+        ry = draw_h / 2.0
+        pts = [
+            QPointF(
+                cx + rx * math.cos(math.radians(60 * i - 90)),
+                cy + ry * math.sin(math.radians(60 * i - 90)),
+            )
+            for i in range(6)
+        ]
+        round_frac = 0.08
+        for i in range(6):
+            p_prev = pts[(i - 1) % 6]
+            p_curr = pts[i]
+            p_next = pts[(i + 1) % 6]
+            start = QPointF(
+                p_curr.x() + (p_prev.x() - p_curr.x()) * round_frac,
+                p_curr.y() + (p_prev.y() - p_curr.y()) * round_frac,
+            )
+            end = QPointF(
+                p_curr.x() + (p_next.x() - p_curr.x()) * round_frac,
+                p_curr.y() + (p_next.y() - p_curr.y()) * round_frac,
+            )
+            if i == 0:
+                path.moveTo(start)
+            else:
+                path.lineTo(start)
+            path.quadTo(p_curr, end)
+        path.closeSubpath()
     else:
         max_r = min(draw_w, draw_h) / 2.0
         if corner_radius is None:
@@ -220,6 +284,229 @@ def _build_linear_gradient(
     return grad
 
 
+def rotate_frame(frame_bgr: np.ndarray, rotation: int) -> np.ndarray:
+    """Rotaciona um frame BGR em múltiplos de 90° no sentido horário (0, 90, 180, 270)."""
+    rot = int(rotation) % 360
+    if rot == 90:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if rot == 180:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_180)
+    if rot == 270:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame_bgr
+
+
+def create_brb_image(
+    base_image: QImage | QPixmap | None,
+    target_w: int,
+    target_h: int,
+    text: str = "Volto já",
+) -> QImage:
+    """
+    Gera um QImage estilizado de 'Volto já' (BRB) desfocando/escurecendo o último frame
+    capturado (ou um fundo escuro elegante) com uma pílula centralizada.
+    """
+    w = max(1, int(target_w))
+    h = max(1, int(target_h))
+    canvas = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    canvas.fill(QColor("#11141D"))
+
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+    if base_image is not None and not base_image.isNull():
+        # Mantém proporção (center-crop) antes de desfocar para nunca deformar ao trocar formato
+        small_w = max(8, w // 14)
+        small_h = max(8, h // 14)
+        if isinstance(base_image, QImage):
+            fitted = base_image.scaled(
+                w,
+                h,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            cx = max(0, (fitted.width() - w) // 2)
+            cy = max(0, (fitted.height() - h) // 2)
+            cropped = fitted.copy(cx, cy, w, h)
+            blurred = cropped.scaled(
+                small_w,
+                small_h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ).scaled(
+                w,
+                h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawImage(0, 0, blurred)
+        else:
+            fitted_pix = base_image.scaled(
+                w,
+                h,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            cx = max(0, (fitted_pix.width() - w) // 2)
+            cy = max(0, (fitted_pix.height() - h) // 2)
+            cropped_pix = fitted_pix.copy(cx, cy, w, h)
+            blurred_pix = cropped_pix.scaled(
+                small_w,
+                small_h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ).scaled(
+                w,
+                h,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawPixmap(0, 0, blurred_pix)
+        painter.fillRect(0, 0, w, h, QColor(12, 15, 22, 150))
+    else:
+        grad = _build_linear_gradient(w, h, "#11141D", "#1E2538", 135.0)
+        painter.fillRect(0, 0, w, h, QBrush(grad))
+
+    label = (text or "Volto já").strip() or "Volto já"
+    min_dim = min(w, h)
+    font_px = max(11, min(22, round(min_dim * 0.08)))
+    font = QFont("Segoe UI")
+    font.setPixelSize(font_px)
+    font.setBold(True)
+    painter.setFont(font)
+    fm = QFontMetrics(font)
+
+    icon_sz = max(12, min(20, round(font_px * 0.95)))
+    max_text_w = max(30, int(w * 0.72) - icon_sz - 24)
+    elided = fm.elidedText(label, Qt.TextElideMode.ElideRight, max_text_w)
+    text_w = fm.horizontalAdvance(elided)
+    pill_w = min(w - 20, text_w + icon_sz + 28)
+    pill_h = max(28, fm.height() + 14)
+    pill_rect = QRectF((w - pill_w) / 2.0, (h - pill_h) / 2.0, pill_w, pill_h)
+
+    painter.setPen(QPen(QColor(255, 255, 255, 48), 1.2))
+    painter.setBrush(QColor(15, 17, 23, 210))
+    painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+
+    pause_pix = get_svg_pixmap("pause", color="#F8FAFC", size=icon_sz)
+    icon_x = round(pill_rect.x() + 12)
+    icon_y = round(pill_rect.y() + (pill_h - icon_sz) / 2.0)
+    painter.drawPixmap(icon_x, icon_y, pause_pix)
+
+    painter.setPen(QColor("#F8FAFC"))
+    text_rect = QRectF(
+        pill_rect.x() + icon_sz + 18,
+        pill_rect.y(),
+        max(1.0, pill_w - icon_sz - 26),
+        pill_h,
+    )
+    painter.drawText(
+        text_rect,
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        elided,
+    )
+    painter.end()
+    return canvas
+
+
+def _draw_lower_third(
+    painter: QPainter,
+    target_w: int,
+    target_h: int,
+    mode: str,
+    margin: float,
+    title: str,
+    subtitle: str = "",
+    bg_color: str = "#0F1117",
+) -> None:
+    """Desenha uma faixa/etiqueta discreta (Lower-Third) na parte inferior do widget."""
+    t = (title or "").strip()
+    s = (subtitle or "").strip()
+    if not t and not s:
+        return
+
+    draw_w = max(1.0, target_w - 2 * margin)
+    draw_h = max(1.0, target_h - 2 * margin)
+    min_dim = min(draw_w, draw_h)
+
+    title_px = max(10, min(18, round(min_dim * 0.062)))
+    sub_px = max(8, min(13, round(min_dim * 0.044)))
+
+    title_font = QFont("Segoe UI")
+    title_font.setPixelSize(title_px)
+    title_font.setBold(True)
+    sub_font = QFont("Segoe UI")
+    sub_font.setPixelSize(sub_px)
+
+    fm_t = QFontMetrics(title_font)
+    fm_s = QFontMetrics(sub_font)
+
+    # Largura útil menor em Círculo/Hexágono para não cortar nas bordas curvas
+    width_ratio = 0.68 if mode in (MODE_CIRCLE, MODE_HEXAGON) else 0.84
+    max_pill_w = max(48.0, draw_w * width_ratio)
+    pad_x = max(8.0, min(14.0, min_dim * 0.04))
+    pad_y = max(4.0, min(8.0, min_dim * 0.025))
+    inner_max_w = max(24, int(max_pill_w - 2 * pad_x))
+
+    elided_t = fm_t.elidedText(t, Qt.TextElideMode.ElideRight, inner_max_w) if t else ""
+    elided_s = fm_s.elidedText(s, Qt.TextElideMode.ElideRight, inner_max_w) if s else ""
+
+    content_w = max(
+        fm_t.horizontalAdvance(elided_t) if elided_t else 0,
+        fm_s.horizontalAdvance(elided_s) if elided_s else 0,
+    )
+    pill_w = min(max_pill_w, content_w + 2 * pad_x)
+    line_gap = 2.0 if (elided_t and elided_s) else 0.0
+    pill_h = (
+        (fm_t.height() if elided_t else 0)
+        + (fm_s.height() if elided_s else 0)
+        + line_gap
+        + 2 * pad_y
+    )
+
+    bottom_inset = (
+        max(14.0, draw_h * 0.11)
+        if mode in (MODE_CIRCLE, MODE_HEXAGON)
+        else max(8.0, draw_h * 0.05)
+    )
+    px = margin + (draw_w - pill_w) / 2.0
+    py = max(margin + 4.0, margin + draw_h - bottom_inset - pill_h)
+    pill_rect = QRectF(px, py, pill_w, pill_h)
+
+    base_col = QColor(bg_color)
+    if not base_col.isValid():
+        base_col = QColor("#0F1117")
+    base_col.setAlpha(212)
+
+    painter.save()
+    painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+    painter.setBrush(base_col)
+    radius = min(10.0, pill_h / 2.0)
+    painter.drawRoundedRect(pill_rect, radius, radius)
+
+    curr_y = py + pad_y
+    if elided_t:
+        painter.setFont(title_font)
+        painter.setPen(QColor("#F8FAFC"))
+        painter.drawText(
+            QRectF(px + pad_x, curr_y, pill_w - 2 * pad_x, fm_t.height()),
+            Qt.AlignmentFlag.AlignCenter,
+            elided_t,
+        )
+        curr_y += fm_t.height() + line_gap
+
+    if elided_s:
+        painter.setFont(sub_font)
+        painter.setPen(QColor("#CBD5E1"))
+        painter.drawText(
+            QRectF(px + pad_x, curr_y, pill_w - 2 * pad_x, fm_s.height()),
+            Qt.AlignmentFlag.AlignCenter,
+            elided_s,
+        )
+    painter.restore()
+
+
 def _draw_mute_badge(
     painter: QPainter,
     target_w: int,
@@ -234,7 +521,7 @@ def _draw_mute_badge(
     badge_d = max(20, min(34, round(min_dim * 0.14)))
     radius = badge_d / 2.0
 
-    if mode == "Círculo":
+    if mode in (MODE_CIRCLE, MODE_HEXAGON):
         cx = margin + draw_w / 2.0 + (draw_w / 2.0 - radius * 0.75) * 0.7071
         cy = margin + draw_h / 2.0 + (draw_h / 2.0 - radius * 0.75) * 0.7071
     else:
@@ -352,6 +639,7 @@ def process_frame(
     vbg_image: str = "",
     vbg_chroma_color: str = "#00ff00",
     vbg_chroma_tolerance: int = 45,
+    rotation: int = 0,
 ):
     """
     Recebe um frame bruto do OpenCV (numpy array) e aplica zoom, pan, crop de
@@ -374,6 +662,9 @@ def process_frame(
         return None
     if target_w <= 0 or target_h <= 0:
         return None
+
+    if rotation:
+        frame = rotate_frame(frame, rotation)
 
     h_orig, w_orig = frame.shape[:2]
     if h_orig <= 0 or w_orig <= 0:
@@ -474,11 +765,19 @@ def create_masked_pixmap(
     bg_color_2: str = "#5B7CFA",
     bg_pixmap: QPixmap | None = None,
     show_mute_badge: bool = False,
+    audio_pulse: float = 0.0,
+    lower_third_enabled: bool = False,
+    lower_third_title: str = "",
+    lower_third_subtitle: str = "",
+    lower_third_color: str = "#0F1117",
+    custom_mask_pixmap: QPixmap | None = None,
+    content_offset_y: float = 0.0,
 ):
     """
-    Gera um QPixmap final com o formato especificado (Círculo ou Retângulo Arredondado),
-    fundo opcional (para transparências), efeitos (sombra projetada / glow de áudio),
-    borda (sólida, gradiente ou anel duplo) e badge opcional de microfone mudo.
+    Gera um QPixmap final com o formato especificado (Círculo, Quadrado, Squircle,
+    Hexágono, 4:3, 16:9, 9:16 ou Máscara Personalizada PNG), fundo opcional,
+    efeitos (sombra projetada / glow reativo proporcional ao áudio),
+    borda (sólida ou gradiente), lower-third opcional e badge de microfone mudo.
     """
     if target_w <= 0 or target_h <= 0:
         return QPixmap()
@@ -488,6 +787,13 @@ def create_masked_pixmap(
     if image_or_pixmap is None:
         return out_pixmap
 
+    pulse = max(0.0, min(1.0, float(audio_pulse)))
+    use_custom_mask = (
+        mode == MODE_CUSTOM_MASK
+        and custom_mask_pixmap is not None
+        and not custom_mask_pixmap.isNull()
+    )
+
     painter = QPainter(out_pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -495,17 +801,20 @@ def create_masked_pixmap(
     has_glow = bool(glow_color and QColor(glow_color).isValid())
     effect_pad = (
         max(6.0, min(12.0, min(target_w, target_h) * 0.04))
-        if (drop_shadow or has_glow or reserve_effect_pad)
+        if (not use_custom_mask and (drop_shadow or has_glow or reserve_effect_pad))
         else 0.0
     )
-    base_margin = max(3.0, border_width / 2.0) if show_border else 1.0
+    eff_border_w = (
+        float(border_width) + pulse * 4.5 if (show_border and border_width > 0) else 0.0
+    )
+    base_margin = max(3.0, eff_border_w / 2.0) if (show_border and not use_custom_mask) else 1.0
     clip_margin = min(
         base_margin + effect_pad, max(1.0, min(target_w, target_h) / 2.0 - 4.0)
     )
     path = _get_mask_path(target_w, target_h, mode, clip_margin, corner_radius)
 
     # Recorte estritamente externo para sombra e glow (nunca vazam para dentro da borda/transparência)
-    if drop_shadow or has_glow:
+    if not use_custom_mask and (drop_shadow or has_glow):
         outer_clip = QPainterPath()
         outer_clip.addRect(0.0, 0.0, float(target_w), float(target_h))
         outer_clip = outer_clip.subtracted(path)
@@ -525,11 +834,12 @@ def create_masked_pixmap(
                 painter.drawPath(path)
                 painter.restore()
 
-        # 2. Glow externo suave reativo ao áudio (apenas exterior)
+        # 2. Glow externo suave reativo ao áudio (proporcional a pulse quando ativo)
         if has_glow:
             glow_base = QColor(glow_color)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            base_w = float(border_width if show_border else 4.0)
+            base_w = float(eff_border_w if show_border else 4.0)
+            pulse_boost = 1.0 + pulse * 0.65
             for extra_w, alpha in (
                 (14.0, 14),
                 (10.0, 24),
@@ -537,15 +847,16 @@ def create_masked_pixmap(
                 (4.0, 56),
             ):
                 gc = QColor(glow_base)
-                gc.setAlpha(alpha)
+                gc.setAlpha(min(220, round(alpha * pulse_boost)))
                 gpen = QPen(gc)
-                gpen.setWidthF(base_w + extra_w)
+                gpen.setWidthF(base_w + extra_w * (1.0 + pulse * 0.35))
                 painter.setPen(gpen)
                 painter.drawPath(path)
 
         painter.restore()
 
-    painter.setClipPath(path)
+    if not use_custom_mask:
+        painter.setClipPath(path)
 
     # 3. Fundo dentro da máscara (útil para avatares PNG/WebP transparentes)
     dest_rect = (
@@ -562,12 +873,18 @@ def create_masked_pixmap(
         bc = QColor(bg_color)
         if not bc.isValid():
             bc = QColor("#161A24")
-        painter.fillPath(path, bc)
+        if use_custom_mask:
+            painter.fillRect(0, 0, target_w, target_h, bc)
+        else:
+            painter.fillPath(path, bc)
     elif bg_mode == "Gradiente":
         bg_grad = _build_linear_gradient(
             target_w, target_h, bg_color or "#161A24", bg_color_2 or "#5B7CFA", 45.0
         )
-        painter.fillPath(path, QBrush(bg_grad))
+        if use_custom_mask:
+            painter.fillRect(0, 0, target_w, target_h, QBrush(bg_grad))
+        else:
+            painter.fillPath(path, QBrush(bg_grad))
     elif bg_mode == "Imagem" and bg_pixmap is not None and not bg_pixmap.isNull():
         scaled_bg = bg_pixmap.scaled(
             target_w,
@@ -579,15 +896,16 @@ def create_masked_pixmap(
         bg_y = (scaled_bg.height() - target_h) // 2
         painter.drawPixmap(0, 0, scaled_bg, bg_x, bg_y, target_w, target_h)
 
-    # 4. Imagem / Frame principal
+    # 4. Imagem / Frame principal (com deslocamento vertical opcional para PNGTuber bounce)
     draw_x = round(dest_rect.x())
-    draw_y = round(dest_rect.y())
+    draw_y = round(dest_rect.y() + float(content_offset_y))
     draw_w = max(1, round(dest_rect.width()))
     draw_h = max(1, round(dest_rect.height()))
 
     if isinstance(image_or_pixmap, QImage):
         if (
             effect_pad == 0.0
+            and content_offset_y == 0.0
             and image_or_pixmap.width() == target_w
             and image_or_pixmap.height() == target_h
         ):
@@ -596,13 +914,16 @@ def create_masked_pixmap(
             scaled = image_or_pixmap.scaled(
                 draw_w,
                 draw_h,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            painter.drawImage(draw_x, draw_y, scaled)
+            crop_x = max(0, (scaled.width() - draw_w) // 2)
+            crop_y = max(0, (scaled.height() - draw_h) // 2)
+            painter.drawImage(draw_x, draw_y, scaled, crop_x, crop_y, draw_w, draw_h)
     else:
         if (
             effect_pad == 0.0
+            and content_offset_y == 0.0
             and image_or_pixmap.width() == target_w
             and image_or_pixmap.height() == target_h
         ):
@@ -618,10 +939,21 @@ def create_masked_pixmap(
             crop_y = (pixmap.height() - draw_h) // 2
             painter.drawPixmap(draw_x, draw_y, pixmap, crop_x, crop_y, draw_w, draw_h)
 
+    if use_custom_mask and custom_mask_pixmap is not None:
+        scaled_mask = custom_mask_pixmap.scaled(
+            target_w,
+            target_h,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawPixmap(0, 0, scaled_mask)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
     painter.setClipping(False)
 
-    # 5. Borda (Sólida, Gradiente ou Anel Duplo)
-    if show_border and border_width > 0:
+    # 5. Borda (Sólida ou Gradiente; proporcional ao áudio quando audio_pulse > 0)
+    if show_border and eff_border_w > 0 and not use_custom_mask:
         color = QColor(border_color)
         if not color.isValid():
             color = QColor("#4d6fc4")
@@ -634,18 +966,31 @@ def create_masked_pixmap(
                 border_color_2 or "#A855F7",
                 border_gradient_angle,
             )
-            pen = QPen(QBrush(grad), float(border_width))
+            pen = QPen(QBrush(grad), float(eff_border_w))
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
         else:
             pen = QPen(color)
-            pen.setWidthF(float(border_width))
+            pen.setWidthF(float(eff_border_w))
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
 
-    # 6. Badge de microfone mudo
+    # 6. Rótulo / Lower-Third opcional
+    if lower_third_enabled and (lower_third_title or lower_third_subtitle):
+        _draw_lower_third(
+            painter,
+            target_w,
+            target_h,
+            mode,
+            clip_margin,
+            lower_third_title,
+            lower_third_subtitle,
+            lower_third_color,
+        )
+
+    # 7. Badge de microfone mudo
     if show_mute_badge:
         _draw_mute_badge(painter, target_w, target_h, mode, clip_margin)
 

@@ -16,3 +16,6 @@ class ShortcutSignals(QObject):
     toggle_border_mode_signal = pyqtSignal()
     toggle_border_visibility_signal = pyqtSignal()
     toggle_click_through_signal = pyqtSignal()
+    next_widget_preset_signal = pyqtSignal()
+    cycle_corner_signal = pyqtSignal()
+    toggle_freeze_signal = pyqtSignal()
