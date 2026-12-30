@@ -69,7 +69,7 @@ O aplicativo opera em dois modos:
 
 - Captura de vídeo assíncrona em thread dedicada (`CameraWorker`) com descarte de frames sob pressão, reconexão automática e retomada instantânea Avatar → Câmera
 - Análise de áudio compartilhada (`SharedAudioManager`) com VU meter animado em 60 FPS e marcador de Noise Gate
-- Encaixe magnético nas bordas do monitor (compatível com múltiplos monitores e coordenadas negativas)
+- Encaixe magnético nas bordas do monitor e opção **Manter dentro da tela** (respeitando a barra de tarefas ao mover, redimensionar ou trocar de formato, com deslize suave e suporte a múltiplos monitores/coordenadas negativas)
 - Modo **Click-Through** (`Alt + L`) para deixar cliques passarem através do widget
 - Atalhos globais customizáveis via diálogo próprio usando `RegisterHotKey` nativo do Windows (com fallback automático em outras plataformas)
 - Logs rotativos salvos em `%APPDATA%/PiP_Cam/logs/pipcam.log`
