@@ -1,6 +1,13 @@
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap, QWheelEvent
-from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PyQt6.QtGui import (
+    QColor,
+    QFocusEvent,
+    QKeyEvent,
+    QMouseEvent,
+    QPixmap,
+    QWheelEvent,
+)
+from PyQt6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
 
 from classes.ui.hotkey_dialog import HotkeyDialog, HotkeyRecorderEdit
 from classes.ui.modern_widgets import (
@@ -410,3 +417,121 @@ class TestModernWidgets:
         assert dlg_q.btn_cancel is not None
         dlg_q.btn_cancel.click()
         assert dlg_q.result() == dlg_q.DialogCode.Rejected
+
+    def test_smooth_slider_ignores_wheel_and_value_badge_handles_wheel_and_edit(
+        self, qtbot
+    ):
+        """SmoothSlider ignora scroll (para rolar a página), enquanto SliderValueBadge aceita scroll e edição validada."""
+        from classes.ui.modern_widgets import SliderValueBadge
+
+        slider = SmoothSlider(Qt.Orientation.Horizontal)
+        slider.setRange(100, 500)
+        slider.setSingleStep(10)
+        slider.setValue(100)
+        qtbot.add_widget(slider)
+
+        badge = SliderValueBadge(
+            "1.0x",
+            slider=slider,
+            scale=100.0,
+            allow_float=True,
+            formatter=lambda v: f"{v / 100:.1f}x",
+        )
+        slider.valueChanged.connect(lambda v: badge.setText(f"{v / 100:.1f}x"))
+        qtbot.add_widget(badge)
+
+        # Scroll direto no SmoothSlider é ignorado e não altera o valor
+        ev_slider_wheel = QWheelEvent(
+            QPointF(20, 10),
+            QPointF(20, 10),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        slider.wheelEvent(ev_slider_wheel)
+        assert ev_slider_wheel.isAccepted() is False
+        assert slider.value() == 100
+
+        # Scroll no indicador (badge) ajusta passo a passo e aceita o evento
+        ev_badge_up = QWheelEvent(
+            QPointF(20, 10),
+            QPointF(20, 10),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        badge.wheelEvent(ev_badge_up)
+        assert ev_badge_up.isAccepted() is True
+        assert slider.value() == 110
+        assert badge.text() == "1.1x"
+
+        # Edição manual válida com vírgula decimal -> aplica escala e reformata
+        badge.focusInEvent(QFocusEvent(QFocusEvent.Type.FocusIn))
+        assert badge.text() == "1.1"
+        QLineEdit.setText(badge, "2,5")
+        badge._on_return_pressed()
+        assert slider.value() == 250
+        assert badge.text() == "2.5x"
+
+        # Edição fora do intervalo -> clamp ao máximo (500 -> 5.0x)
+        badge.focusInEvent(QFocusEvent(QFocusEvent.Type.FocusIn))
+        QLineEdit.setText(badge, "99")
+        badge.focusOutEvent(QFocusEvent(QFocusEvent.Type.FocusOut))
+        assert slider.value() == 500
+        assert badge.text() == "5.0x"
+
+        # Entrada inválida/vazia -> mantém valor atual e restaura formatação
+        badge.focusInEvent(QFocusEvent(QFocusEvent.Type.FocusIn))
+        QLineEdit.setText(badge, "")
+        badge.focusOutEvent(QFocusEvent(QFocusEvent.Type.FocusOut))
+        assert slider.value() == 500
+        assert badge.text() == "5.0x"
+
+        # Escape cancela edição sem alterar slider
+        badge.focusInEvent(QFocusEvent(QFocusEvent.Type.FocusIn))
+        QLineEdit.setText(badge, "1.5")
+        esc_ev = QKeyEvent(
+            QKeyEvent.Type.KeyPress,
+            Qt.Key.Key_Escape,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        badge.keyPressEvent(esc_ev)
+        badge.focusOutEvent(QFocusEvent(QFocusEvent.Type.FocusOut))
+        assert slider.value() == 500
+        assert badge.text() == "5.0x"
+
+        # Slider com valores negativos (ex.: Brilho -50..50)
+        b_slider = SmoothSlider(Qt.Orientation.Horizontal)
+        b_slider.setRange(-50, 50)
+        b_slider.setValue(0)
+        qtbot.add_widget(b_slider)
+        b_badge = SliderValueBadge(
+            "0",
+            slider=b_slider,
+            formatter=lambda v: f"{v:+d}" if v != 0 else "0",
+        )
+        qtbot.add_widget(b_badge)
+        b_badge.focusInEvent(QFocusEvent(QFocusEvent.Type.FocusIn))
+        QLineEdit.setText(b_badge, "-25")
+        b_badge._on_return_pressed()
+        assert b_slider.value() == -25
+        assert b_badge.text() == "-25"
+
+        # Animação suave (visualPos) ao mudar valor em slider visível
+        slider.resize(200, 24)
+        slider.show()
+        qtbot.wait(20)
+        slider.setValue(200)
+        assert slider.value() == 200
+        assert slider._value_anim.state() == slider._value_anim.State.Running
+        qtbot.wait_until(
+            lambda: slider._value_anim.state() != slider._value_anim.State.Running,
+            timeout=1000,
+        )
+        assert slider._current_visual_value() == 200.0
