@@ -31,6 +31,7 @@ else:
 CONFIG_FILE = os.path.join(BASE_DIR, "pip_config.json")
 AVATAR_DIR = os.path.join(BASE_DIR, "avatars")
 BACKGROUND_DIR = os.path.join(BASE_DIR, "backgrounds")
+WIDGET_THUMB_DIR = os.path.join(BASE_DIR, "widget_thumbs")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 
 
@@ -181,12 +182,15 @@ DEFAULT_CONFIGS = {
     "avatars": [],
     "selected_avatar_id": "",
     "sync_avatar_to_active_widget": True,
+    "widget_presets": [],
+    "selected_widget_id": "",
     "multi_cam_mode": False,
     "hide_toolbar": False,
     "hide_launcher_on_start": True,
     "minimize_to_tray": True,
     "sidebar_collapsed": False,
     "snap_to_edges": True,
+    "keep_within_screen": True,
     "click_through": False,
     "keep_camera_on_avatar": False,
     "hotkey_focus_only": False,
@@ -310,6 +314,80 @@ def is_rect_visible_on_screens(x, y, width, height, screens=None):
         if inter.width() >= min_visible and inter.height() >= min_visible:
             return True
     return False
+
+
+def _find_target_screen(x, y, width, height, screens=None):
+    """
+    Seleciona o monitor mais apropriado para um retângulo (x, y, width, height):
+    1. O monitor que contém o centro do retângulo;
+    2. Caso contrário, o monitor com maior área de interseção;
+    3. Caso esteja totalmente fora de todos os monitores, o monitor mais próximo.
+    """
+    from PyQt6.QtCore import QPoint, QRect
+    from PyQt6.QtGui import QGuiApplication
+
+    if screens is None:
+        screens = QGuiApplication.screens()
+    if not screens:
+        return None
+
+    w = max(1, int(width))
+    h = max(1, int(height))
+    cx = int(x) + w // 2
+    cy = int(y) + h // 2
+    center = QPoint(cx, cy)
+
+    for screen in screens:
+        if screen.geometry().contains(center):
+            return screen
+
+    win_rect = QRect(int(x), int(y), w, h)
+    best_screen = None
+    best_area = 0
+    for screen in screens:
+        inter = win_rect.intersected(screen.geometry())
+        if not inter.isEmpty():
+            area = inter.width() * inter.height()
+            if area > best_area:
+                best_area = area
+                best_screen = screen
+    if best_screen is not None:
+        return best_screen
+
+    best_dist = None
+    for screen in screens:
+        g = screen.geometry()
+        dx = max(g.x() - cx, 0, cx - (g.x() + g.width()))
+        dy = max(g.y() - cy, 0, cy - (g.y() + g.height()))
+        dist_sq = dx * dx + dy * dy
+        if best_dist is None or dist_sq < best_dist:
+            best_dist = dist_sq
+            best_screen = screen
+    return best_screen
+
+
+def clamp_rect_to_screens(x, y, width, height, screens=None):
+    """
+    Ajusta (x, y) para manter o retângulo completamente dentro da área útil
+    (availableGeometry, respeitando a barra de tarefas) do monitor correspondente.
+    Suporta múltiplos monitores e coordenadas negativas.
+    """
+    target = _find_target_screen(x, y, width, height, screens=screens)
+    if target is None:
+        return int(x), int(y)
+
+    geo = target.availableGeometry()
+    w = max(1, int(width))
+    h = max(1, int(height))
+
+    min_x = geo.x()
+    max_x = geo.x() + max(0, geo.width() - w)
+    min_y = geo.y()
+    max_y = geo.y() + max(0, geo.height() - h)
+
+    clamped_x = max(min_x, min(int(x), max_x))
+    clamped_y = max(min_y, min(int(y), max_y))
+    return clamped_x, clamped_y
 
 
 def get_valid_window_pos(saved_x, saved_y, width, height, screens=None):

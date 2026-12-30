@@ -14,7 +14,7 @@ from PyQt6.QtCore import (
     pyqtProperty,  # type: ignore[attr-defined]
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -120,6 +120,34 @@ class HoverAnimatedButton(QPushButton):
         self.update()
 
     textOpacity = pyqtProperty(float, fget=_get_text_opacity, fset=_set_text_opacity)
+
+    def set_colors(
+        self,
+        *,
+        bg: str | None = None,
+        hover_bg: str | None = None,
+        pressed_bg: str | None = None,
+        border: str | None = None,
+        hover_border: str | None = None,
+        text_color: str | None = None,
+        hover_text_color: str | None = None,
+    ):
+        """Atualiza dinamicamente a paleta do botão preservando a animação de hover."""
+        if bg is not None:
+            self._bg = QColor(bg)
+        if hover_bg is not None:
+            self._hover_bg = QColor(hover_bg)
+        if pressed_bg is not None:
+            self._pressed_bg = QColor(pressed_bg)
+        if border is not None:
+            self._border = QColor(border)
+        if hover_border is not None:
+            self._hover_border = QColor(hover_border)
+        if text_color is not None:
+            self._text_color = QColor(text_color)
+        if hover_text_color is not None:
+            self._hover_text_color = QColor(hover_text_color)
+        self.update()
 
     def set_collapsed(self, collapsed: bool, tooltip: str = "", animate: bool = True):
         """
@@ -335,14 +363,16 @@ class SmoothSlider(QSlider):
         )
         self.update()
 
-    @pyqtProperty(float)
-    def hoverProgress(self) -> float:
+    def _get_hover_progress(self) -> float:
         return self._hover_progress
 
-    @hoverProgress.setter
-    def hoverProgress(self, value: float):
+    def _set_hover_progress(self, value: float):
         self._hover_progress = max(0.0, min(1.0, float(value)))
         self.update()
+
+    hoverProgress = pyqtProperty(
+        float, fget=_get_hover_progress, fset=_set_hover_progress
+    )
 
     def _animate_hover(self, target: float):
         self._hover_anim.stop()
@@ -485,6 +515,8 @@ class ToggleSwitch(QCheckBox):
 
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
+        self._full_text = text
+        self._align_left = True
         self._knob_pos = 1.0 if self.isChecked() else 0.0
         self._hover_progress = 0.0
         self._track_w = 40
@@ -1174,11 +1206,8 @@ class AnimatedStackedWidget(QStackedWidget):
         if widget is None or not self.isVisible():
             return
 
-        target = (
-            widget.widget()
-            if isinstance(widget, QScrollArea) and widget.widget() is not None
-            else widget
-        )
+        inner = widget.widget() if isinstance(widget, QScrollArea) else None
+        target = inner if inner is not None else widget
 
         effect = QGraphicsOpacityEffect(target)
         effect.setOpacity(0.0)
@@ -1212,7 +1241,7 @@ class ModernComboBox(QComboBox):
         # Desativa o efeito legado de rolagem de combobox do Windows para que
         # nosso fade-in/fade-out de opacidade seja exibido sem conflito
         app = QApplication.instance()
-        if app is not None:
+        if isinstance(app, QApplication):
             app.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1556,7 +1585,7 @@ class LivePreviewWidget(QWidget):
 
     def __init__(self, width: int = 290, height: int = 240, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(min(width, 260), min(height, 220))
+        self.setMinimumSize(min(width, 260), min(height, 160))
         self.resize(width, height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
@@ -1592,6 +1621,12 @@ class LivePreviewWidget(QWidget):
         if mode != self._mode:
             self._mode = mode
             self._reposition_toolbar()
+
+    def pixmap(self) -> QPixmap:
+        """Retorna o pixmap atualmente exibido no preview."""
+        if self._current_pixmap is not None and not self._current_pixmap.isNull():
+            return self._current_pixmap
+        return self.video_label.pixmap()
 
     def _reposition_toolbar(self):
         cw, ch = self.toolbar.adapt_to_size(
@@ -1644,12 +1679,14 @@ class LivePreviewWidget(QWidget):
         if self._current_pixmap is not None and not self._current_pixmap.isNull():
             self.video_label.setPixmap(self._current_pixmap)
 
-    def _apply_pixmap(self, pixmap):
+    def _apply_pixmap(self, pixmap: QPixmap | None):
+        if pixmap is None:
+            self.video_label.clear()
+            return
         if (
             self._crossfade_from is not None
             and not self._crossfade_from.isNull()
             and self._crossfade_progress < 1.0
-            and pixmap is not None
             and not pixmap.isNull()
             and self._crossfade_from.size() == pixmap.size()
         ):
@@ -1660,15 +1697,17 @@ class LivePreviewWidget(QWidget):
             display = pixmap
         self.video_label.setPixmap(display)
 
-    def setPixmap(self, pixmap):
+    def setPixmap(self, pixmap: QPixmap | None):
         self._current_pixmap = pixmap
         self._apply_pixmap(pixmap)
-        self._has_pixmap = pixmap is not None and not pixmap.isNull()
-        if self._has_pixmap:
+        if pixmap is not None and not pixmap.isNull():
+            self._has_pixmap = True
             new_w, new_h = pixmap.width(), pixmap.height()
             if new_w != self._content_w or new_h != self._content_h:
                 self._content_w, self._content_h = new_w, new_h
                 self._reposition_toolbar()
+        else:
+            self._has_pixmap = False
 
     def setText(self, text: str):
         self.video_label.setText(text)
@@ -1742,7 +1781,9 @@ class LivePreviewWidget(QWidget):
 
     def enterEvent(self, event):
         if event is not None and hasattr(event, "position"):
-            self._update_toolbar_hover(self._is_point_over_live_widget(event.position()))
+            self._update_toolbar_hover(
+                self._is_point_over_live_widget(event.position())
+            )
         super().enterEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -1841,9 +1882,7 @@ class ModernMessageDialog(QDialog):
         title_lbl.setWordWrap(True)
 
         body_lbl = QLabel(text)
-        body_lbl.setStyleSheet(
-            f"font-size: 13px; color: {COLORS['text_secondary']};"
-        )
+        body_lbl.setStyleSheet(f"font-size: 13px; color: {COLORS['text_secondary']};")
         body_lbl.setWordWrap(True)
         body_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -1879,7 +1918,9 @@ class ModernMessageDialog(QDialog):
         self.btn_confirm = HoverAnimatedButton(
             confirm_text,
             bg=COLORS["danger"] if is_danger_btn else COLORS["accent"],
-            hover_bg=COLORS["danger_hover"] if is_danger_btn else COLORS["accent_hover"],
+            hover_bg=COLORS["danger_hover"]
+            if is_danger_btn
+            else COLORS["accent_hover"],
             pressed_bg="#B91C1C" if is_danger_btn else COLORS["accent_pressed"],
             border="#00000000",
             hover_border="#00000000",

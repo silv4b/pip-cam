@@ -32,7 +32,7 @@ from classes.ui.floating_toolbar import FloatingToolbar
 from classes.ui.icons import get_icon
 from classes.ui.modern_widgets import SmoothMenu
 from classes.ui.theme import COLORS
-from utils.functions import IS_MACOS, get_valid_window_pos
+from utils.functions import IS_MACOS, clamp_rect_to_screens, get_valid_window_pos
 from utils.logger import get_logger
 
 logger = get_logger("pip_widget")
@@ -115,6 +115,7 @@ class PipCameraWidget(QWidget):
         virtual_bg_chroma_tolerance=45,
         mirror_video=True,
         snap_to_edges=True,
+        keep_within_screen=True,
         click_through=False,
         keep_camera_on_avatar=False,
         hotkey_focus_only=False,
@@ -200,6 +201,7 @@ class PipCameraWidget(QWidget):
 
         self.hide_toolbar_flag = bool(hide_toolbar)
         self.snap_to_edges = bool(snap_to_edges)
+        self.keep_within_screen = bool(keep_within_screen)
         self.click_through = bool(click_through)
         self.keep_camera_on_avatar = bool(keep_camera_on_avatar)
         self.hotkey_focus_only = bool(hotkey_focus_only)
@@ -228,6 +230,8 @@ class PipCameraWidget(QWidget):
         self._returning_to_launcher = False
         self._closing_with_fade = False
         self._fade_anim: QPropertyAnimation | None = None
+        self._pos_anim: QPropertyAnimation | None = None
+        self._watched_screens: list = []
         self._current_pixmap: QPixmap | None = None
         self._crossfade_from: QPixmap | None = None
         self._crossfade_progress: float = 1.0
@@ -369,6 +373,7 @@ class PipCameraWidget(QWidget):
 
         # Conecta aos sinais globais do launcher gerados pelo HotkeyManager
         self._connect_shortcuts()
+        self._connect_screen_signals()
 
     # ==========================================
     # Sessão de Inicialização Auxiliar
@@ -957,6 +962,12 @@ class PipCameraWidget(QWidget):
             )
         if "snap_to_edges" in settings:
             self.snap_to_edges = bool(settings["snap_to_edges"])
+        keep_within_changed = False
+        if "keep_within_screen" in settings:
+            new_keep_within = bool(settings["keep_within_screen"])
+            if new_keep_within != self.keep_within_screen:
+                self.keep_within_screen = new_keep_within
+                keep_within_changed = True
         if "hide_toolbar" in settings:
             self.hide_toolbar_flag = bool(settings["hide_toolbar"])
             if self.hide_toolbar_flag:
@@ -1149,6 +1160,8 @@ class PipCameraWidget(QWidget):
         if size_changed:
             self.update_ui_geometry()
         else:
+            if keep_within_changed and self.keep_within_screen:
+                self._enforce_screen_bounds(persist=True, animate=True)
             self._push_worker_params()
             self._refresh_display()
 
@@ -1247,6 +1260,8 @@ class PipCameraWidget(QWidget):
                     vx, vy = get_valid_window_pos(
                         mode_cfg["x"], mode_cfg["y"], self.curr_w, self.curr_h
                     )
+                    if self.keep_within_screen:
+                        vx, vy = self._clamp_to_screen(vx, vy)
                     self.target_pos = QPoint(vx, vy)
                     self.move(self.target_pos)
 
@@ -1373,7 +1388,8 @@ class PipCameraWidget(QWidget):
         """
         self.click_through = not self.click_through
         was_visible = self.isVisible()
-        current_pos = self.pos()
+        current_pos = self.target_pos if self._is_pos_animating() else self.pos()
+        self._cancel_pos_animation()
         self.target_pos = current_pos
         self.controls_container.hide()
         self._apply_window_flags()
@@ -1382,7 +1398,7 @@ class PipCameraWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         if was_visible:
             self.show()
-            self.move(current_pos)
+            self.move(self.target_pos)
             self._refresh_display()
             self._start_fade(
                 self.windowOpacity(),
@@ -1426,7 +1442,9 @@ class PipCameraWidget(QWidget):
             return
 
         if self.isVisible():
-            self.target_pos = self.pos()
+            if not self._is_pos_animating():
+                self.target_pos = self.pos()
+            self._cancel_pos_animation()
             self._start_fade(
                 self.windowOpacity(),
                 0.0,
@@ -1457,6 +1475,9 @@ class PipCameraWidget(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         was_initializing = self._initializing
+        if self.keep_within_screen:
+            cx, cy = self._clamp_to_screen(self.target_pos.x(), self.target_pos.y())
+            self.target_pos = QPoint(cx, cy)
         self.move(self.target_pos)
         self.activateWindow()
         self.raise_()
@@ -1497,7 +1518,15 @@ class PipCameraWidget(QWidget):
             container_h,
         )
         self._push_worker_params()
-        if not self._initializing:
+        if self._initializing:
+            if self.keep_within_screen:
+                cx, cy = self._clamp_to_screen(
+                    self.target_pos.x(), self.target_pos.y()
+                )
+                self.target_pos = QPoint(cx, cy)
+        else:
+            self._cancel_pos_animation()
+            self._enforce_screen_bounds(persist=False, animate=False)
             self._refresh_display()
             self.store_current_state()
 
@@ -1510,6 +1539,119 @@ class PipCameraWidget(QWidget):
             if self.use_avatar and self._using_avatar_custom_size:
                 self.avatar_size = new_size
             self.update_ui_geometry()
+
+    def _connect_screen_signals(self):
+        """Observa adição/remoção de monitores e mudanças de área útil (resolução/barra de tarefas)."""
+        app = QGuiApplication.instance()
+        if not isinstance(app, QGuiApplication):
+            return
+        try:
+            app.screenAdded.connect(self._on_screen_added)
+            app.screenRemoved.connect(self._on_screen_removed)
+        except Exception:  # noqa: BLE001, S110
+            pass
+        for screen in QGuiApplication.screens():
+            self._watch_screen(screen)
+
+    def _watch_screen(self, screen):
+        if screen is None or screen in self._watched_screens:
+            return
+        try:
+            screen.availableGeometryChanged.connect(self._on_screen_geometry_changed)
+            self._watched_screens.append(screen)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    def _disconnect_screen_signals(self):
+        app = QGuiApplication.instance()
+        if isinstance(app, QGuiApplication):
+            for sig, slot in (
+                (app.screenAdded, self._on_screen_added),
+                (app.screenRemoved, self._on_screen_removed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        for screen in list(self._watched_screens):
+            try:
+                screen.availableGeometryChanged.disconnect(
+                    self._on_screen_geometry_changed
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
+        self._watched_screens.clear()
+
+    def _on_screen_added(self, screen):
+        self._watch_screen(screen)
+
+    def _on_screen_removed(self, screen):
+        if screen in self._watched_screens:
+            try:
+                screen.availableGeometryChanged.disconnect(
+                    self._on_screen_geometry_changed
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
+            self._watched_screens.remove(screen)
+        self._on_screen_geometry_changed()
+
+    def _on_screen_geometry_changed(self, _geo=None):
+        """Reajusta automaticamente o widget se um monitor for removido ou a área útil mudar."""
+        if self._cleaned_up or self._initializing or not self.keep_within_screen:
+            return
+        self._enforce_screen_bounds(persist=True, animate=True)
+
+    def _is_pos_animating(self) -> bool:
+        return (
+            self._pos_anim is not None
+            and self._pos_anim.state() == QPropertyAnimation.State.Running
+        )
+
+    def _cancel_pos_animation(self):
+        if self._pos_anim is not None:
+            self._pos_anim.stop()
+            self._pos_anim = None
+
+    def _on_pos_anim_finished(self):
+        self._pos_anim = None
+
+    def _move_to(self, x: int, y: int, animate: bool = False):
+        """Move o widget para (x, y), opcionalmente com deslize suave (~120ms)."""
+        target = QPoint(int(x), int(y))
+        self.target_pos = target
+        self._cancel_pos_animation()
+        if target == self.pos():
+            return
+        if animate and self.isVisible():
+            anim = QPropertyAnimation(self, b"pos", self)
+            anim.setDuration(120)
+            anim.setStartValue(self.pos())
+            anim.setEndValue(target)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.finished.connect(self._on_pos_anim_finished)
+            self._pos_anim = anim
+            anim.start()
+        else:
+            self.move(target)
+
+    def _clamp_to_screen(self, x: int, y: int) -> tuple[int, int]:
+        """Mantém o widget completamente dentro da área útil do monitor (respeitando barra de tarefas)."""
+        if not self.keep_within_screen:
+            return x, y
+        return clamp_rect_to_screens(x, y, self.curr_w, self.curr_h)
+
+    def _enforce_screen_bounds(self, persist: bool = False, animate: bool = False) -> bool:
+        """Ajusta a posição atual do widget para dentro da área útil da tela se necessário."""
+        if not self.keep_within_screen:
+            return False
+        cx, cy = self._clamp_to_screen(self.x(), self.y())
+        if cx != self.x() or cy != self.y():
+            self._move_to(cx, cy, animate=animate)
+            if persist and not self._initializing:
+                self.store_current_state()
+            return True
+        return False
 
     def _apply_magnetic_snap(self, x: int, y: int) -> tuple[int, int]:
         """Encaixa o widget suavemente nas bordas/cantos da tela onde ele está."""
@@ -1558,7 +1700,8 @@ class PipCameraWidget(QWidget):
         """
         if self._initializing:
             return
-        self.target_pos = self.pos()
+        save_pos = self.target_pos if self._is_pos_animating() else self.pos()
+        self.target_pos = save_pos
         global_updates = {
             "use_avatar": self.use_avatar,
             "avatar_zoom": self.avatar_zoom,
@@ -1605,8 +1748,8 @@ class PipCameraWidget(QWidget):
             "zoom": self.zoom,
             "pan_x": self.pan_x,
             "pan_y": self.pan_y,
-            "x": self.x(),
-            "y": self.y(),
+            "x": save_pos.x(),
+            "y": save_pos.y(),
             "mirror": self.mirror_video,
         }
         if not self._using_avatar_custom_size:
@@ -1632,6 +1775,7 @@ class PipCameraWidget(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._cancel_pos_animation()
             self.old_pos = event.globalPosition().toPoint()
 
     def mouseMoveEvent(self, event):
@@ -1644,9 +1788,14 @@ class PipCameraWidget(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.old_pos is not None:
             self.old_pos = None
-            snapped_x, snapped_y = self._apply_magnetic_snap(self.x(), self.y())
-            if snapped_x != self.x() or snapped_y != self.y():
-                self.move(snapped_x, snapped_y)
+            x, y = self.x(), self.y()
+            if self.keep_within_screen:
+                x, y = self._clamp_to_screen(x, y)
+            x, y = self._apply_magnetic_snap(x, y)
+            if self.keep_within_screen:
+                x, y = self._clamp_to_screen(x, y)
+            if x != self.x() or y != self.y():
+                self._move_to(x, y, animate=True)
             self.store_current_state()
 
     def mouseDoubleClickEvent(self, event):
@@ -1795,10 +1944,12 @@ class PipCameraWidget(QWidget):
         self._cleaned_up = True
 
         self._disconnect_shortcuts()
+        self._disconnect_screen_signals()
         self._cancel_crossfade()
         if self._fade_anim is not None:
             self._fade_anim.stop()
         self.store_current_state()
+        self._cancel_pos_animation()
         self.config_manager.save_now()
         self._detach_audio()
         if hasattr(self, "camera_worker") and self.camera_worker is not None:

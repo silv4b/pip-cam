@@ -84,6 +84,10 @@ from classes.core.video_processor import (
     min_base_size_for_mode,
     process_avatar,
 )
+from classes.core.widget_manager import (
+    WidgetManager,
+    normalize_widget_settings,
+)
 from classes.ui.avatar_widgets import AvatarGalleryWidget
 from classes.ui.filter_dialogs import FilterDialog
 from classes.ui.hotkey_dialog import HotkeyDialog
@@ -110,6 +114,10 @@ from classes.ui.theme import (
     force_windows_normal_state,
     get_app_stylesheet,
 )
+from classes.ui.widget_library_widgets import (
+    WidgetGalleryWidget,
+    WidgetNameDialog,
+)
 from classes.views.pip_widget import (
     MAX_WIDGET_SIZE,
     MIN_WIDGET_SIZE,
@@ -120,7 +128,9 @@ from utils.functions import (
     BASE_DIR,
     DEFAULT_HOTKEYS,
     IS_WINDOWS,
+    WIDGET_THUMB_DIR,
     block_signals,
+    clamp_rect_to_screens,
     get_valid_window_pos,
     resource_path,
 )
@@ -128,6 +138,7 @@ from utils.logger import get_logger, shutdown_logging
 
 logger = get_logger("launcher")
 _INITIAL_AVATAR_DIR = AVATAR_DIR
+_INITIAL_WIDGET_THUMB_DIR = WIDGET_THUMB_DIR
 
 
 class Launcher(QWidget):
@@ -145,8 +156,9 @@ class Launcher(QWidget):
 
     PAGE_CAMERA = 0
     PAGE_AVATARS = 1
-    PAGE_APPEARANCE = 2
-    PAGE_AUDIO_SYSTEM = 3
+    PAGE_WIDGETS = 2
+    PAGE_APPEARANCE = 3
+    PAGE_AUDIO_SYSTEM = 4
 
     def __init__(self):
         super().__init__()
@@ -176,6 +188,9 @@ class Launcher(QWidget):
         self._last_preview_image: QImage | None = None
 
         self._selected_avatar_id: str = ""
+        self._selected_widget_id: str = ""
+        self._loaded_widget_ignore_keys: set[str] = set()
+        self._widget_is_dirty: bool = False
         self._cached_avatar_path: str = ""
         self._cached_avatar_pixmap: QPixmap | None = None
         self._cached_avatar_render_key: tuple | None = None
@@ -260,6 +275,10 @@ class Launcher(QWidget):
                 "Gerencie sua biblioteca de avatares e personalize cada foto individualmente.",
             ),
             (
+                "Biblioteca de Widgets",
+                "Salve configurações completas do preview e alterne entre seus widgets em um clique.",
+            ),
+            (
                 "Aparência",
                 "Personalize a borda padrão e o estilo visual do overlay.",
             ),
@@ -291,6 +310,7 @@ class Launcher(QWidget):
         self.pages = AnimatedStackedWidget()
         self.pages.addWidget(self._build_camera_page())
         self.pages.addWidget(self._build_avatars_page())
+        self.pages.addWidget(self._build_widgets_page())
         self.pages.addWidget(self._build_appearance_page())
         self.pages.addWidget(self._build_audio_system_page())
         self.pages.currentChanged.connect(self._on_page_changed)
@@ -591,6 +611,7 @@ class Launcher(QWidget):
 
         self.nav_camera = SidebarNavButton("Câmera", "camera", fixed_icon_center_x=22)
         self.nav_avatars = SidebarNavButton("Avatares", "user", fixed_icon_center_x=22)
+        self.nav_widgets = SidebarNavButton("Widgets", "layers", fixed_icon_center_x=22)
         self.nav_appearance = SidebarNavButton(
             "Aparência", "palette", fixed_icon_center_x=22
         )
@@ -602,6 +623,7 @@ class Launcher(QWidget):
             (
                 self.nav_camera,
                 self.nav_avatars,
+                self.nav_widgets,
                 self.nav_appearance,
                 self.nav_audio_system,
             )
@@ -676,6 +698,7 @@ class Launcher(QWidget):
         for btn in (
             self.nav_camera,
             self.nav_avatars,
+            self.nav_widgets,
             self.nav_appearance,
             self.nav_audio_system,
         ):
@@ -1219,6 +1242,152 @@ class Launcher(QWidget):
                 self.card_avatar,
                 self.card_avatar_border,
                 self.card_avatar_bg,
+            ]
+        )
+
+    # ==========================================
+    # Página 3: Biblioteca de Widgets
+    # ==========================================
+
+    def _build_widgets_page(self) -> QScrollArea:
+        # Card 1: Biblioteca de Widgets Salvos
+        self.card_widget_library = SettingsCard("Biblioteca de Widgets", "layers")
+
+        self.btn_widgets_save_current = HoverAnimatedButton(
+            "Salvar Atual",
+            bg=COLORS["accent"],
+            hover_bg=COLORS["accent_hover"],
+            pressed_bg=COLORS["accent_pressed"],
+            border="#00000000",
+            hover_border="#00000000",
+            text_color="#FFFFFF",
+            hover_text_color="#FFFFFF",
+            radius=8,
+        )
+        self.btn_widgets_save_current.setStyleSheet(
+            "font-size: 12px; font-weight: 600;"
+        )
+        self.btn_widgets_save_current.setFixedHeight(30)
+        self.btn_widgets_save_current.setFixedWidth(112)
+        self.btn_widgets_save_current.setIcon(get_icon("plus", color="#FFFFFF", size=13))
+        self.btn_widgets_save_current.setIconSize(QSize(13, 13))
+        self.btn_widgets_save_current.setToolTip(
+            "Salvar as configurações atuais do preview como um novo widget"
+        )
+        self.btn_widgets_save_current.clicked.connect(self.save_current_widget_as_new)
+        self.card_widget_library.add_header_widget(self.btn_widgets_save_current)
+
+        self.widget_gallery = WidgetGalleryWidget()
+        self.widget_gallery.widget_selected.connect(self._on_widget_selected)
+        self.widget_gallery.widget_remove_requested.connect(
+            self._on_widget_remove_requested
+        )
+        self.widget_gallery.save_current_clicked.connect(
+            self.save_current_widget_as_new
+        )
+        self.card_widget_library.add_custom_widget(self.widget_gallery)
+
+        widget_lib_hint = QLabel(
+            "Clique em um widget para aplicar todas as suas configurações no preview. "
+            "Ao editá-lo, use 'Atualizar Widget' no painel de pré-visualização."
+        )
+        widget_lib_hint.setObjectName("FieldHint")
+        widget_lib_hint.setWordWrap(True)
+        self.card_widget_library.add_custom_widget(widget_lib_hint)
+
+        # Card 2: Detalhes do Widget Selecionado
+        self.card_widget_details = SettingsCard("Widget Selecionado", "sliders")
+
+        self.btn_remove_widget = HoverAnimatedButton(
+            "",
+            bg="#2A181D",
+            hover_bg=COLORS["danger"],
+            pressed_bg="#B91C1C",
+            border="#52262E",
+            hover_border=COLORS["danger"],
+            radius=8,
+        )
+        self.btn_remove_widget.setFixedSize(30, 30)
+        self.btn_remove_widget.setIcon(get_icon("trash", color="#FCA5A5", size=14))
+        self.btn_remove_widget.setIconSize(QSize(14, 14))
+        self.btn_remove_widget.setToolTip("Remover widget selecionado da biblioteca")
+        self.btn_remove_widget.clicked.connect(self._remove_selected_widget)
+        self.card_widget_details.add_header_widget(self.btn_remove_widget)
+
+        self._widget_details_group = FadeEnabledGroup()
+
+        self.widget_name_input = QLineEdit()
+        self.widget_name_input.setFixedHeight(34)
+        self.widget_name_input.setPlaceholderText("Nome do widget")
+        self.widget_name_input.textChanged.connect(self._on_widget_name_changed)
+        self.widget_name_input.editingFinished.connect(
+            self._on_widget_name_editing_finished
+        )
+        self._widget_details_group.add_widget_row("Nome", self.widget_name_input)
+
+        self.widget_summary_label = QLabel(
+            "Selecione um widget da biblioteca para visualizar ou editar."
+        )
+        self.widget_summary_label.setObjectName("FieldHint")
+        self.widget_summary_label.setWordWrap(True)
+        self._widget_details_group.add_custom_widget(self.widget_summary_label)
+
+        widget_actions_row = QWidget()
+        widget_actions_layout = QHBoxLayout(widget_actions_row)
+        widget_actions_layout.setContentsMargins(0, 2, 0, 0)
+        widget_actions_layout.setSpacing(8)
+
+        self.btn_duplicate_widget = HoverAnimatedButton(
+            "Duplicar",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            text_color=COLORS["text_secondary"],
+            hover_text_color=COLORS["text_primary"],
+            radius=8,
+        )
+        self.btn_duplicate_widget.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_duplicate_widget.setIcon(
+            get_icon("copy", color=COLORS["text_secondary"], size=14)
+        )
+        self.btn_duplicate_widget.setIconSize(QSize(14, 14))
+        self.btn_duplicate_widget.setFixedHeight(34)
+        self.btn_duplicate_widget.clicked.connect(self._duplicate_selected_widget)
+
+        self.btn_revert_widget = HoverAnimatedButton(
+            "Descartar alterações",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            text_color=COLORS["text_secondary"],
+            hover_text_color=COLORS["text_primary"],
+            radius=8,
+        )
+        self.btn_revert_widget.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_revert_widget.setIcon(
+            get_icon("rotate-ccw", color=COLORS["text_secondary"], size=14)
+        )
+        self.btn_revert_widget.setIconSize(QSize(14, 14))
+        self.btn_revert_widget.setFixedHeight(34)
+        self.btn_revert_widget.setToolTip(
+            "Recarrega as configurações salvas originalmente neste widget"
+        )
+        self.btn_revert_widget.clicked.connect(self._revert_selected_widget)
+
+        widget_actions_layout.addWidget(self.btn_duplicate_widget, 1)
+        widget_actions_layout.addWidget(self.btn_revert_widget, 1)
+        self._widget_details_group.add_custom_widget(widget_actions_row)
+
+        self.card_widget_details.add_custom_widget(self._widget_details_group)
+
+        return self._wrap_page(
+            [
+                self.card_widget_library,
+                self.card_widget_details,
             ]
         )
 
@@ -1835,6 +2004,15 @@ class Launcher(QWidget):
             "Alinha automaticamente o widget às bordas do monitor",
         )
 
+        self.check_keep_within_screen = ToggleSwitch()
+        self.check_keep_within_screen.setChecked(True)
+        self.check_keep_within_screen.stateChanged.connect(self._on_setting_changed)
+        card_sys.add_toggle_row(
+            "Manter dentro da tela",
+            self.check_keep_within_screen,
+            "Impede que o widget saia das bordas do monitor ao mover ou redimensionar",
+        )
+
         self.check_keep_cam_avatar = ToggleSwitch()
         self.check_keep_cam_avatar.stateChanged.connect(self._on_setting_changed)
         card_sys.add_toggle_row(
@@ -1875,8 +2053,8 @@ class Launcher(QWidget):
         stage_card = QFrame()
         stage_card.setObjectName("PreviewStageCard")
         stage_layout = QVBoxLayout(stage_card)
-        stage_layout.setContentsMargins(16, 14, 16, 14)
-        stage_layout.setSpacing(12)
+        stage_layout.setContentsMargins(16, 12, 16, 12)
+        stage_layout.setSpacing(8)
 
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
@@ -1929,9 +2107,31 @@ class Launcher(QWidget):
             self.preview_specs_label, alignment=Qt.AlignmentFlag.AlignCenter
         )
 
+        # Seletor rápido de Widget salvo diretamente no painel de pré-visualização
+        preview_widget_row = QHBoxLayout()
+        preview_widget_row.setContentsMargins(0, 2, 0, 0)
+        preview_widget_row.setSpacing(8)
+        preview_w_icon = QLabel()
+        preview_w_icon.setPixmap(
+            get_svg_pixmap("layers", color=COLORS["text_secondary"], size=15)
+        )
+        preview_w_icon.setFixedSize(16, 16)
+        preview_w_icon.setToolTip("Biblioteca de Widgets")
+        self.preview_widget_combo = ModernComboBox()
+        self.preview_widget_combo.setFixedHeight(32)
+        self.preview_widget_combo.setToolTip(
+            "Escolher um widget salvo da biblioteca no preview"
+        )
+        self.preview_widget_combo.activated.connect(
+            self._on_preview_widget_combo_activated
+        )
+        preview_widget_row.addWidget(preview_w_icon)
+        preview_widget_row.addWidget(self.preview_widget_combo, 1)
+        stage_layout.addLayout(preview_widget_row)
+
         # Seletor rápido de template de avatar diretamente no painel de pré-visualização
         preview_avatar_row = QHBoxLayout()
-        preview_avatar_row.setContentsMargins(0, 2, 0, 0)
+        preview_avatar_row.setContentsMargins(0, 0, 0, 0)
         preview_avatar_row.setSpacing(8)
         preview_av_icon = QLabel()
         preview_av_icon.setPixmap(
@@ -1940,7 +2140,7 @@ class Launcher(QWidget):
         preview_av_icon.setFixedSize(16, 16)
         preview_av_icon.setToolTip("Template de Avatar")
         self.preview_avatar_combo = ModernComboBox()
-        self.preview_avatar_combo.setFixedHeight(34)
+        self.preview_avatar_combo.setFixedHeight(32)
         self.preview_avatar_combo.setToolTip("Escolher template de avatar no preview")
         self.preview_avatar_combo.activated.connect(
             self._on_preview_avatar_combo_activated
@@ -1948,6 +2148,63 @@ class Launcher(QWidget):
         preview_avatar_row.addWidget(preview_av_icon)
         preview_avatar_row.addWidget(self.preview_avatar_combo, 1)
         stage_layout.addLayout(preview_avatar_row)
+
+        # Botão Salvar / Atualizar Widget (+ botão discreto Salvar Novo quando modificado)
+        widget_save_row = QHBoxLayout()
+        widget_save_row.setContentsMargins(0, 0, 0, 0)
+        widget_save_row.setSpacing(6)
+
+        self.btn_save_widget = HoverAnimatedButton(
+            "Salvar Widget",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border=COLORS["accent"],
+            text_color=COLORS["text_primary"],
+            hover_text_color="#FFFFFF",
+            radius=9,
+        )
+        self.btn_save_widget.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_save_widget.setIcon(
+            get_icon("save", color=COLORS["text_primary"], size=14)
+        )
+        self.btn_save_widget.setIconSize(QSize(14, 14))
+        self.btn_save_widget.setFixedHeight(32)
+        self.btn_save_widget.setToolTip(
+            "Salvar todas as configurações atuais do preview na Biblioteca de Widgets"
+        )
+        self.btn_save_widget.clicked.connect(
+            self._on_preview_save_or_update_widget_clicked
+        )
+
+        self.btn_save_widget_as_new = HoverAnimatedButton(
+            "Salvar Novo",
+            bg=COLORS["bg_input"],
+            hover_bg=COLORS["bg_input_hover"],
+            pressed_bg="#1B202E",
+            border="#2A3042",
+            hover_border="#424D6B",
+            text_color=COLORS["text_secondary"],
+            hover_text_color=COLORS["text_primary"],
+            radius=9,
+        )
+        self.btn_save_widget_as_new.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.btn_save_widget_as_new.setIcon(
+            get_icon("plus", color=COLORS["text_secondary"], size=13)
+        )
+        self.btn_save_widget_as_new.setIconSize(QSize(13, 13))
+        self.btn_save_widget_as_new.setFixedHeight(32)
+        self.btn_save_widget_as_new.setFixedWidth(108)
+        self.btn_save_widget_as_new.setToolTip(
+            "Salvar estas alterações como um novo widget sem sobrescrever o atual"
+        )
+        self.btn_save_widget_as_new.clicked.connect(self.save_current_widget_as_new)
+        self.btn_save_widget_as_new.hide()
+
+        widget_save_row.addWidget(self.btn_save_widget, 1)
+        widget_save_row.addWidget(self.btn_save_widget_as_new)
+        stage_layout.addLayout(widget_save_row)
 
         hint_label = QLabel(
             "Passe o mouse para testar os controles · Scroll tamanho · Ctrl+Scroll zoom"
@@ -2146,6 +2403,12 @@ class Launcher(QWidget):
             return AVATAR_DIR
         return uf.AVATAR_DIR
 
+    def _resolve_widget_thumb_dir(self) -> str:
+        """Retorna WIDGET_THUMB_DIR respeitando monkeypatch em utils.functions ou patch local."""
+        if WIDGET_THUMB_DIR != _INITIAL_WIDGET_THUMB_DIR:
+            return WIDGET_THUMB_DIR
+        return uf.WIDGET_THUMB_DIR
+
     def _current_avatar_path(self) -> str:
         selected = AvatarManager.get_avatar(self.all_configs, self._selected_avatar_id)
         if selected is not None:
@@ -2200,6 +2463,8 @@ class Launcher(QWidget):
             self.all_configs, avatar_dir=self._resolve_avatar_dir()
         ):
             self.config_manager.request_save()
+        if WidgetManager.sync_configs(self.all_configs):
+            self.config_manager.request_save()
 
         with block_signals(
             self.cam_combo,
@@ -2252,6 +2517,7 @@ class Launcher(QWidget):
             self.check_hide_on_start,
             self.check_minimize_to_tray,
             self.check_snap_edges,
+            self.check_keep_within_screen,
             self.check_keep_cam_avatar,
             self.check_hotkey_focus_only,
             self.check_auto_start,
@@ -2436,6 +2702,15 @@ class Launcher(QWidget):
             self._selected_avatar_id = (
                 selected_avatar["id"] if selected_avatar is not None else ""
             )
+            selected_widget = WidgetManager.get_selected_widget(self.all_configs)
+            self._selected_widget_id = (
+                selected_widget["id"] if selected_widget is not None else ""
+            )
+            self._loaded_widget_ignore_keys = (
+                self._compute_widget_ignore_keys(selected_widget["settings"])
+                if selected_widget is not None
+                else set()
+            )
             avatar_path = (
                 selected_avatar["path"]
                 if selected_avatar is not None
@@ -2484,6 +2759,9 @@ class Launcher(QWidget):
             self.check_snap_edges.setChecked(
                 bool(self.all_configs.get("snap_to_edges", True))
             )
+            self.check_keep_within_screen.setChecked(
+                bool(self.all_configs.get("keep_within_screen", True))
+            )
             self.check_keep_cam_avatar.setChecked(
                 bool(self.all_configs.get("keep_camera_on_avatar", False))
             )
@@ -2519,6 +2797,7 @@ class Launcher(QWidget):
         self.set_sidebar_collapsed(
             bool(self.all_configs.get("sidebar_collapsed", False)), animate=False
         )
+        self._refresh_widget_library_ui()
         self._sync_live_preview_chrome()
 
     # ==========================================
@@ -2943,6 +3222,8 @@ class Launcher(QWidget):
             self._avatar_border_group.finish_immediately()
         if hasattr(self, "_avatar_bg_group"):
             self._avatar_bg_group.finish_immediately()
+        if hasattr(self, "_widget_details_group"):
+            self._widget_details_group.finish_immediately()
         if 0 <= index < len(self._page_headers):
             title, subtitle = self._page_headers[index]
             self.page_title_label.setText(title)
@@ -3997,6 +4278,723 @@ class Launcher(QWidget):
         self._sync_mic_preview_state()
         self._on_avatar_detail_changed()
 
+    # ==========================================
+    # Biblioteca de Widgets Completos
+    # ==========================================
+
+    def _collect_widget_snapshot(self) -> dict:
+        """Captura um snapshot normalizado de todas as configurações do widget no preview."""
+        mode = self.mode_combo.currentText()
+        min_s = min_base_size_for_mode(mode, MIN_WIDGET_SIZE)
+        try:
+            size = max(min_s, min(MAX_WIDGET_SIZE, int(self.size_input.text())))
+        except (ValueError, TypeError):
+            size = max(min_s, 300)
+
+        av_border_mode = self._current_avatar_border_mode()
+        av_border_color = (
+            self.avatar_color_input.text().strip()
+            if av_border_mode == AVATAR_BORDER_MODE_SOLID
+            else ""
+        )
+        av_bg_mode = self._current_avatar_bg_mode()
+        av_bg_c1 = (
+            self.avatar_item_bg_color_input.text().strip()
+            if av_bg_mode in (AVATAR_BG_MODE_SOLID, AVATAR_BG_MODE_GRADIENT)
+            else ""
+        )
+        av_bg_c2 = (
+            self.avatar_item_bg_color_2_input.text().strip()
+            if av_bg_mode == AVATAR_BG_MODE_GRADIENT
+            else ""
+        )
+        av_bg_img = (
+            self._avatar_item_bg_image_path
+            if av_bg_mode == AVATAR_BG_MODE_IMAGE
+            else ""
+        )
+
+        cam_data = self.cam_combo.currentData()
+        cam_name = (
+            self.cam_combo.currentText()
+            if cam_data not in (None, -1)
+            else ""
+        )
+
+        return normalize_widget_settings(
+            {
+                "camera_name": cam_name,
+                "mode": mode,
+                "size": size,
+                "zoom": self.zoom_slider.value(),
+                "pan_x": self.pan_x_slider.value(),
+                "pan_y": self.pan_slider.value(),
+                "mirror_video": self.check_mirror.isChecked(),
+                "use_avatar": self.btn_preview_avatar.isChecked(),
+                "selected_avatar_id": self._selected_avatar_id,
+                "avatar_mode": self._current_avatar_mode(),
+                "avatar_size": self._current_avatar_size(),
+                "avatar_zoom": self.avatar_zoom_slider.value(),
+                "avatar_pan_x": self.avatar_pan_x_slider.value(),
+                "avatar_pan_y": self.avatar_pan_slider.value(),
+                "avatar_mirror": self.check_avatar_mirror.isChecked(),
+                "avatar_border_mode": av_border_mode,
+                "avatar_border_color": av_border_color,
+                "avatar_item_bg_mode": av_bg_mode,
+                "avatar_item_bg_color": av_bg_c1,
+                "avatar_item_bg_color_2": av_bg_c2,
+                "avatar_item_bg_image": av_bg_img,
+                "border_mode": self.border_mode_combo.currentText(),
+                "show_border": self.check_show_border.isChecked(),
+                "border_style": self.border_style_combo.currentText(),
+                "border_color": self.color_input.text().strip() or "#5B7CFA",
+                "border_color_2": self.color_2_input.text().strip() or "#A855F7",
+                "border_gradient_angle": self.gradient_angle_slider.value(),
+                "border_width": self.border_width_slider.value(),
+                "audio_idle_color": self.audio_idle_color_input.text().strip()
+                or "#2d2d2d",
+                "audio_active_color": self.audio_active_color_input.text().strip()
+                or "#2ecc71",
+                "audio_glow": self.check_audio_glow.isChecked(),
+                "corner_radius": self.corner_radius_slider.value(),
+                "drop_shadow": self.check_drop_shadow.isChecked(),
+                "widget_opacity": self.widget_opacity_slider.value(),
+                "click_through_opacity": self.ct_opacity_slider.value(),
+                "show_mute_badge": self.check_show_mute_badge.isChecked(),
+                "avatar_bg_mode": self.avatar_bg_mode_combo.currentText(),
+                "avatar_bg_color": self.avatar_bg_color_input.text().strip()
+                or "#161A24",
+                "avatar_bg_color_2": self.avatar_bg_color_2_input.text().strip()
+                or "#5B7CFA",
+                "avatar_bg_image": self._avatar_bg_image_path,
+                "video_filter": self.video_filter_combo.currentText(),
+                "video_brightness": self.brightness_slider.value(),
+                "video_contrast": self.contrast_slider.value(),
+                "video_saturation": self.saturation_slider.value(),
+                "virtual_bg_mode": self.vbg_mode_combo.currentText(),
+                "virtual_bg_engine": self.vbg_engine_combo.currentText(),
+                "virtual_bg_blur": self.vbg_blur_slider.value(),
+                "virtual_bg_color": self.vbg_color_input.text().strip() or "#161A24",
+                "virtual_bg_color_2": self.vbg_color_2_input.text().strip()
+                or "#5B7CFA",
+                "virtual_bg_image": self._virtual_bg_image_path,
+                "virtual_bg_chroma_color": self.vbg_chroma_color_input.text().strip()
+                or "#00ff00",
+                "virtual_bg_chroma_tolerance": self.vbg_chroma_tol_slider.value(),
+                "hide_toolbar": self.check_hide_toolbar.isChecked(),
+                "starts_muted": self.check_mic_muted.isChecked(),
+                "snap_to_edges": self.check_snap_edges.isChecked(),
+                "keep_within_screen": self.check_keep_within_screen.isChecked(),
+                "keep_camera_on_avatar": self.check_keep_cam_avatar.isChecked(),
+            }
+        )
+
+    def _compute_widget_ignore_keys(self, saved_settings: dict) -> set[str]:
+        """
+        Determina chaves que devem ser ignoradas no dirty-check quando recursos
+        externos (câmera ou avatar específico) do widget salvo não existem mais.
+        """
+        ignore: set[str] = set()
+        saved_cam = str(saved_settings.get("camera_name", "") or "").strip()
+        if not saved_cam or self.cam_combo.findText(saved_cam) == -1:
+            ignore.add("camera_name")
+
+        saved_av_id = str(saved_settings.get("selected_avatar_id", "") or "").strip()
+        if saved_settings.get("use_avatar") and (
+            not saved_av_id
+            or AvatarManager.get_avatar(self.all_configs, saved_av_id) is None
+        ):
+            ignore.update({"use_avatar", "selected_avatar_id"})
+        return ignore
+
+    def _capture_preview_thumbnail(self) -> QPixmap | None:
+        """Captura a miniatura atual do preview (webcam ao vivo ou avatar renderizado)."""
+        if hasattr(self, "preview_label"):
+            pix = self.preview_label.pixmap()
+            if pix is not None and not pix.isNull():
+                return pix.copy()
+        if (
+            self.btn_preview_avatar.isChecked()
+            and self._cached_avatar_rendered is not None
+            and not self._cached_avatar_rendered.isNull()
+        ):
+            return self._cached_avatar_rendered.copy()
+        return None
+
+    def _is_selected_widget_dirty(self) -> bool:
+        if not self._selected_widget_id:
+            return False
+        widget = WidgetManager.get_widget(self.all_configs, self._selected_widget_id)
+        if widget is None:
+            return False
+        current = self._collect_widget_snapshot()
+        return not WidgetManager.settings_equal(
+            widget["settings"],
+            current,
+            ignore_keys=self._loaded_widget_ignore_keys,
+        )
+
+    def _format_widget_summary(self, widget: dict | None) -> str:
+        if widget is None:
+            return "Selecione um widget da biblioteca para visualizar ou editar."
+        s = widget.get("settings") or {}
+        use_av = bool(s.get("use_avatar", False))
+        mode = s.get("avatar_mode") if (use_av and s.get("avatar_mode")) else s.get("mode", "Círculo")
+        size = s.get("avatar_size") if (use_av and s.get("avatar_size")) else s.get("size", 300)
+        b_mode = (
+            s.get("avatar_border_mode")
+            if (use_av and s.get("avatar_border_mode"))
+            else s.get("border_mode", "Cor Sólida")
+        )
+        parts = [
+            "Avatar" if use_av else "Câmera",
+            f"{mode} ({size}px)",
+            b_mode if s.get("show_border", True) else "Sem borda",
+        ]
+        if s.get("video_filter") and s.get("video_filter") != VIDEO_FILTER_NATURAL and not use_av:
+            parts.append(f"Filtro: {s['video_filter']}")
+        if s.get("virtual_bg_mode") and s.get("virtual_bg_mode") != VBG_MODE_NONE and not use_av:
+            parts.append(f"Fundo: {s['virtual_bg_mode']}")
+        if s.get("hide_toolbar"):
+            parts.append("Slim")
+        status = (
+            "Modificado no preview — clique em 'Atualizar Widget' para salvar"
+            if self._widget_is_dirty
+            else "Sincronizado com o preview"
+        )
+        return f"{' · '.join(parts)}\n{status}"
+
+    def _sync_preview_widget_combo(self):
+        if not hasattr(self, "preview_widget_combo"):
+            return
+        widgets = WidgetManager.get_widgets(self.all_configs)
+        combo = self.preview_widget_combo
+        with block_signals(combo):
+            desired_ids = ["", *(w["id"] for w in widgets)]
+            current_ids = [combo.itemData(i) for i in range(combo.count())]
+            placeholder = (
+                "Personalizado (sem widget)"
+                if widgets
+                else "Nenhum widget salvo"
+            )
+            if current_ids == desired_ids:
+                if combo.itemText(0) != placeholder:
+                    combo.setItemText(0, placeholder)
+                for idx, w in enumerate(widgets, start=1):
+                    label = w.get("name", "Widget")
+                    if combo.itemText(idx) != label:
+                        combo.setItemText(idx, label)
+            else:
+                combo.clear()
+                combo.addItem(placeholder, "")
+                for w in widgets:
+                    combo.addItem(w.get("name", "Widget"), w["id"])
+
+            combo.setEnabled(bool(widgets))
+            selected_idx = 0
+            if self._selected_widget_id:
+                found = combo.findData(self._selected_widget_id)
+                if found != -1:
+                    selected_idx = found
+            if combo.currentIndex() != selected_idx:
+                combo.setCurrentIndex(selected_idx)
+
+    def _update_widget_save_button_state(self):
+        """Alterna o botão do preview entre 'Salvar Widget' e 'Atualizar Widget' (+ 'Salvar Novo')."""
+        if not hasattr(self, "btn_save_widget"):
+            return
+
+        selected = (
+            WidgetManager.get_widget(self.all_configs, self._selected_widget_id)
+            if self._selected_widget_id
+            else None
+        )
+        if selected is None:
+            self._selected_widget_id = ""
+            self._widget_is_dirty = False
+        else:
+            self._widget_is_dirty = self._is_selected_widget_dirty()
+
+        if selected is not None and self._widget_is_dirty:
+            self.btn_save_widget.setText("Atualizar Widget")
+            self.btn_save_widget.setIcon(get_icon("save", color="#FFFFFF", size=14))
+            self.btn_save_widget.set_colors(
+                bg="#26376B",
+                hover_bg="#314788",
+                pressed_bg="#1F2D57",
+                border=COLORS["accent"],
+                hover_border=COLORS["accent_hover"],
+                text_color="#FFFFFF",
+                hover_text_color="#FFFFFF",
+            )
+            self.btn_save_widget.setToolTip(
+                f"Atualizar '{selected['name']}' na Biblioteca de Widgets com as alterações atuais"
+            )
+            self.btn_save_widget_as_new.show()
+        else:
+            self.btn_save_widget.setText("Salvar Widget")
+            self.btn_save_widget.setIcon(
+                get_icon("save", color=COLORS["text_primary"], size=14)
+            )
+            self.btn_save_widget.set_colors(
+                bg=COLORS["bg_input"],
+                hover_bg=COLORS["bg_input_hover"],
+                pressed_bg="#1B202E",
+                border="#2A3042",
+                hover_border=COLORS["accent"],
+                text_color=COLORS["text_primary"],
+                hover_text_color="#FFFFFF",
+            )
+            self.btn_save_widget.setToolTip(
+                "Salvar todas as configurações atuais do preview na Biblioteca de Widgets"
+            )
+            self.btn_save_widget_as_new.hide()
+
+        dirty_id = self._selected_widget_id if self._widget_is_dirty else ""
+        if hasattr(self, "widget_gallery"):
+            self.widget_gallery.set_dirty_id(dirty_id)
+        if hasattr(self, "widget_summary_label"):
+            self.widget_summary_label.setText(self._format_widget_summary(selected))
+        if hasattr(self, "btn_revert_widget"):
+            self.btn_revert_widget.setEnabled(
+                selected is not None and self._widget_is_dirty
+            )
+
+    def _update_widget_dirty_state(self):
+        self._update_widget_save_button_state()
+
+    def _refresh_widget_library_ui(self, *, animate: bool = False):
+        widgets = WidgetManager.get_widgets(self.all_configs)
+        selected = (
+            WidgetManager.get_widget(self.all_configs, self._selected_widget_id)
+            if self._selected_widget_id
+            else None
+        )
+        if selected is None:
+            self._selected_widget_id = ""
+            self._widget_is_dirty = False
+        else:
+            self._widget_is_dirty = self._is_selected_widget_dirty()
+
+        dirty_id = self._selected_widget_id if self._widget_is_dirty else ""
+        if hasattr(self, "widget_gallery"):
+            self.widget_gallery.set_widgets(
+                widgets, self._selected_widget_id, dirty_id=dirty_id
+            )
+        self._sync_preview_widget_combo()
+
+        if hasattr(self, "widget_name_input"):
+            with block_signals(self.widget_name_input):
+                self.widget_name_input.setText(
+                    selected["name"] if selected is not None else ""
+                )
+        if hasattr(self, "_widget_details_group"):
+            has_selected = selected is not None
+            do_anim = animate and self.card_widget_details.isVisible()
+            self._widget_details_group.set_enabled_animated(
+                has_selected, animate=do_anim
+            )
+            self.btn_remove_widget.setEnabled(has_selected)
+            self.btn_duplicate_widget.setEnabled(has_selected)
+
+        self._update_widget_save_button_state()
+
+    def _on_preview_save_or_update_widget_clicked(self):
+        if self._selected_widget_id and self._widget_is_dirty:
+            self.update_selected_widget()
+        else:
+            self.save_current_widget_as_new()
+
+    def save_current_widget_as_new(self, *, name: str | None = None) -> dict | None:
+        """Salva o estado completo atual do preview como um novo widget na biblioteca."""
+        snapshot = self._collect_widget_snapshot()
+        if name is None:
+            suggested = WidgetManager.suggest_name(self.all_configs, snapshot)
+            dialog = WidgetNameDialog(suggested, parent=self)
+            if not dialog.exec():
+                return None
+            final_name = dialog.get_name()
+        else:
+            final_name = name.strip() or WidgetManager.suggest_name(
+                self.all_configs, snapshot
+            )
+
+        thumb_pix = self._capture_preview_thumbnail()
+        entry = WidgetManager.add_widget(
+            self.all_configs,
+            final_name,
+            snapshot,
+            thumbnail_pixmap=thumb_pix,
+            thumb_dir=self._resolve_widget_thumb_dir(),
+            select=True,
+        )
+        self._selected_widget_id = entry["id"]
+        self._loaded_widget_ignore_keys = set()
+        self._widget_is_dirty = False
+        self.save_current_launcher_settings()
+        self.config_manager.save_now()
+        self._refresh_widget_library_ui(animate=True)
+        return entry
+
+    def update_selected_widget(self) -> dict | None:
+        """Atualiza o widget atualmente selecionado na biblioteca com as alterações do preview."""
+        if not self._selected_widget_id:
+            return None
+        snapshot = self._collect_widget_snapshot()
+        thumb_pix = self._capture_preview_thumbnail()
+        updated = WidgetManager.update_widget(
+            self.all_configs,
+            self._selected_widget_id,
+            settings=snapshot,
+            thumbnail_pixmap=thumb_pix,
+            thumb_dir=self._resolve_widget_thumb_dir(),
+        )
+        if updated is None:
+            return None
+        self._loaded_widget_ignore_keys = set()
+        self._widget_is_dirty = False
+        self.save_current_launcher_settings()
+        self.config_manager.save_now()
+        self._refresh_widget_library_ui()
+        return updated
+
+    def _on_preview_widget_combo_activated(self, index: int):
+        widget_id = str(self.preview_widget_combo.itemData(index) or "")
+        if not widget_id:
+            WidgetManager.select_widget(self.all_configs, "")
+            self._selected_widget_id = ""
+            self._loaded_widget_ignore_keys = set()
+            self._widget_is_dirty = False
+            self.save_current_launcher_settings()
+            self._refresh_widget_library_ui(animate=True)
+            return
+        self._on_widget_selected(widget_id)
+
+    def _on_widget_selected(self, widget_id: str):
+        if not widget_id:
+            return
+        self.apply_widget_preset(widget_id)
+
+    def apply_widget_preset(self, widget_id: str) -> bool:
+        """Aplica todas as configurações de um widget salvo no preview e nos controles do Launcher."""
+        entry = WidgetManager.select_widget(self.all_configs, widget_id)
+        if entry is None:
+            return False
+
+        s = normalize_widget_settings(entry.get("settings"))
+        self._cancel_framing_reset_anim()
+        self._cancel_avatar_framing_reset_anim()
+
+        prev_cam_idx = self.cam_combo.currentData()
+        ignore_keys: set[str] = set()
+
+        with block_signals(
+            self.cam_combo,
+            self.mode_combo,
+            self.size_input,
+            self.zoom_slider,
+            self.pan_slider,
+            self.pan_x_slider,
+            self.check_mirror,
+            self.check_use_avatar,
+            self.btn_preview_avatar,
+            self.avatar_name_input,
+            self.avatar_mode_combo,
+            self.avatar_size_input,
+            self.avatar_zoom_slider,
+            self.avatar_pan_slider,
+            self.avatar_pan_x_slider,
+            self.check_avatar_mirror,
+            self.avatar_border_mode_combo,
+            self.avatar_color_input,
+            self.avatar_item_bg_mode_combo,
+            self.avatar_item_bg_color_input,
+            self.avatar_item_bg_color_2_input,
+            self.avatar_item_bg_image_edit,
+            self.border_mode_combo,
+            self.check_show_border,
+            self.border_style_combo,
+            self.color_input,
+            self.color_2_input,
+            self.gradient_angle_slider,
+            self.border_width_slider,
+            self.audio_idle_color_input,
+            self.audio_active_color_input,
+            self.check_audio_glow,
+            self.corner_radius_slider,
+            self.check_drop_shadow,
+            self.widget_opacity_slider,
+            self.ct_opacity_slider,
+            self.check_show_mute_badge,
+            self.avatar_bg_mode_combo,
+            self.avatar_bg_color_input,
+            self.avatar_bg_color_2_input,
+            self.avatar_bg_image_edit,
+            self.video_filter_combo,
+            self.brightness_slider,
+            self.contrast_slider,
+            self.saturation_slider,
+            self.vbg_mode_combo,
+            self.vbg_engine_combo,
+            self.vbg_blur_slider,
+            self.vbg_color_input,
+            self.vbg_color_2_input,
+            self.vbg_image_edit,
+            self.vbg_chroma_color_input,
+            self.vbg_chroma_tol_slider,
+            self.check_hide_toolbar,
+            self.check_mic_muted,
+            self.check_snap_edges,
+            self.check_keep_within_screen,
+            self.check_keep_cam_avatar,
+        ):
+            saved_cam = s["camera_name"]
+            if saved_cam:
+                cam_idx = self.cam_combo.findText(saved_cam)
+                if cam_idx != -1:
+                    self.cam_combo.setCurrentIndex(cam_idx)
+                else:
+                    ignore_keys.add("camera_name")
+            else:
+                ignore_keys.add("camera_name")
+
+            self.mode_combo.setCurrentText(s["mode"])
+            min_s = min_base_size_for_mode(s["mode"], MIN_WIDGET_SIZE)
+            clamped_size = max(min_s, min(MAX_WIDGET_SIZE, int(s["size"])))
+            self.size_input.setText(str(clamped_size))
+            self.zoom_slider.setValue(s["zoom"])
+            self.pan_x_slider.setValue(s["pan_x"])
+            self.pan_slider.setValue(s["pan_y"])
+            self.update_zoom_label(s["zoom"])
+            self.update_pan_x_label(s["pan_x"])
+            self.update_pan_label(s["pan_y"])
+            self.check_mirror.setChecked(s["mirror_video"])
+
+            # Aparência global
+            self.border_mode_combo.setCurrentText(s["border_mode"])
+            self.check_show_border.setChecked(s["show_border"])
+            self.border_style_combo.setCurrentText(s["border_style"])
+            self.color_input.setText(s["border_color"])
+            self.color_swatches.set_active_color(s["border_color"])
+            self._set_compact_color_value(self.color_2_input, s["border_color_2"])
+            self.gradient_angle_slider.setValue(s["border_gradient_angle"])
+            self.gradient_angle_label.setText(f"{s['border_gradient_angle']}°")
+            self.border_width_slider.setValue(s["border_width"])
+            self.border_width_label.setText(f"{s['border_width']}px")
+
+            self._set_compact_color_value(
+                self.audio_idle_color_input, s["audio_idle_color"]
+            )
+            self._set_compact_color_value(
+                self.audio_active_color_input, s["audio_active_color"]
+            )
+            self.check_audio_glow.setChecked(s["audio_glow"])
+
+            self.corner_radius_slider.setValue(s["corner_radius"])
+            self.corner_radius_label.setText(f"{s['corner_radius']}px")
+            self.check_drop_shadow.setChecked(s["drop_shadow"])
+            self.widget_opacity_slider.setValue(s["widget_opacity"])
+            self.widget_opacity_label.setText(f"{s['widget_opacity']}%")
+            self.ct_opacity_slider.setValue(s["click_through_opacity"])
+            self.ct_opacity_label.setText(f"{s['click_through_opacity']}%")
+            self.check_show_mute_badge.setChecked(s["show_mute_badge"])
+
+            self.avatar_bg_mode_combo.setCurrentText(s["avatar_bg_mode"])
+            self._set_compact_color_value(
+                self.avatar_bg_color_input, s["avatar_bg_color"]
+            )
+            self._set_compact_color_value(
+                self.avatar_bg_color_2_input, s["avatar_bg_color_2"]
+            )
+            self._avatar_bg_image_path = s["avatar_bg_image"]
+            self.avatar_bg_image_edit.setText(
+                os.path.basename(self._avatar_bg_image_path)
+                if self._avatar_bg_image_path
+                else ""
+            )
+
+            self.video_filter_combo.setCurrentText(s["video_filter"])
+            self.brightness_slider.setValue(s["video_brightness"])
+            self.brightness_label.setText(
+                f"{s['video_brightness']:+d}" if s["video_brightness"] != 0 else "0"
+            )
+            self.contrast_slider.setValue(s["video_contrast"])
+            self.contrast_label.setText(f"{s['video_contrast']}%")
+            self.saturation_slider.setValue(s["video_saturation"])
+            self.saturation_label.setText(f"{s['video_saturation']}%")
+
+            self.vbg_mode_combo.setCurrentText(s["virtual_bg_mode"])
+            self.vbg_engine_combo.setCurrentText(s["virtual_bg_engine"])
+            self.vbg_blur_slider.setValue(s["virtual_bg_blur"])
+            self.vbg_blur_label.setText(str(s["virtual_bg_blur"]))
+            self._set_compact_color_value(
+                self.vbg_color_input, s["virtual_bg_color"]
+            )
+            self._set_compact_color_value(
+                self.vbg_color_2_input, s["virtual_bg_color_2"]
+            )
+            self._virtual_bg_image_path = s["virtual_bg_image"]
+            self.vbg_image_edit.setText(
+                os.path.basename(self._virtual_bg_image_path)
+                if self._virtual_bg_image_path
+                else ""
+            )
+            self._set_compact_color_value(
+                self.vbg_chroma_color_input, s["virtual_bg_chroma_color"]
+            )
+            self.vbg_chroma_tol_slider.setValue(s["virtual_bg_chroma_tolerance"])
+            self.vbg_chroma_tol_label.setText(
+                f"{s['virtual_bg_chroma_tolerance']}%"
+            )
+
+            # Comportamento do widget
+            self.check_hide_toolbar.setChecked(s["hide_toolbar"])
+            self.check_mic_muted.setChecked(s["starts_muted"])
+            self.check_snap_edges.setChecked(s["snap_to_edges"])
+            self.check_keep_within_screen.setChecked(s["keep_within_screen"])
+            self.check_keep_cam_avatar.setChecked(s["keep_camera_on_avatar"])
+
+            # Avatar (aplica avatar específico e overrides quando o widget usa avatar)
+            if s["use_avatar"]:
+                target_av = AvatarManager.select_avatar(
+                    self.all_configs, s["selected_avatar_id"]
+                )
+                if target_av is not None:
+                    updated_av = AvatarManager.update_avatar(
+                        self.all_configs,
+                        target_av["id"],
+                        mode=s["avatar_mode"],
+                        size=s["avatar_size"],
+                        zoom=s["avatar_zoom"],
+                        pan_x=s["avatar_pan_x"],
+                        pan_y=s["avatar_pan_y"],
+                        mirror=s["avatar_mirror"],
+                        border_mode=s["avatar_border_mode"],
+                        border_color=s["avatar_border_color"],
+                        bg_mode=s["avatar_item_bg_mode"],
+                        bg_color=s["avatar_item_bg_color"],
+                        bg_color_2=s["avatar_item_bg_color_2"],
+                        bg_image=s["avatar_item_bg_image"],
+                    )
+                    self._selected_avatar_id = target_av["id"]
+                    self._load_cached_avatar(target_av["path"])
+                    self._populate_avatar_editor_fields(updated_av or target_av)
+                    can_use_av = self._cached_avatar_pixmap is not None
+                    self.btn_preview_avatar.setChecked(can_use_av)
+                    self.check_use_avatar.setChecked(can_use_av)
+                    if not can_use_av:
+                        ignore_keys.update({"use_avatar", "selected_avatar_id"})
+                else:
+                    self.btn_preview_avatar.setChecked(False)
+                    self.check_use_avatar.setChecked(False)
+                    ignore_keys.update({"use_avatar", "selected_avatar_id"})
+            else:
+                self.btn_preview_avatar.setChecked(False)
+                self.check_use_avatar.setChecked(False)
+
+        self._selected_widget_id = entry["id"]
+        self._loaded_widget_ignore_keys = ignore_keys
+        self._widget_is_dirty = False
+        self._cached_bg_path = ""
+
+        self._update_size_bounds_hint()
+        self._update_avatar_size_bounds_hint()
+        self._refresh_avatar_gallery()
+        self._update_avatar_border_controls()
+        self._update_avatar_bg_controls()
+        self._update_global_avatar_bg_controls()
+        self._update_virtual_bg_controls()
+        self.toggle_border_config(self.border_mode_combo.currentText())
+        self._update_avatar_controls_visibility(animate=False)
+
+        self.save_current_launcher_settings()
+        self._refresh_widget_library_ui(animate=True)
+        self._sync_live_preview_chrome()
+
+        if self.isVisible():
+            self.preview_label.start_crossfade()
+
+        new_cam_idx = self.cam_combo.currentData()
+        if new_cam_idx != prev_cam_idx:
+            self.restart_preview()
+        else:
+            if self.preview_worker is not None:
+                use_av = self.btn_preview_avatar.isChecked() and bool(
+                    self._cached_avatar_pixmap
+                )
+                self.preview_worker.set_paused(use_av, release_device=False)
+            self._push_preview_params()
+            self._redraw_preview_now()
+
+        self._sync_open_pips()
+        return True
+
+    def _on_widget_name_changed(self, text: str):
+        if not self._selected_widget_id:
+            return
+        clean = text.strip()
+        if not clean:
+            return
+        updated = WidgetManager.update_widget(
+            self.all_configs, self._selected_widget_id, name=clean
+        )
+        if updated is not None:
+            self.widget_gallery.update_tile(
+                updated, is_selected=True, is_dirty=self._widget_is_dirty
+            )
+            self._sync_preview_widget_combo()
+            self._update_widget_save_button_state()
+            self.config_manager.request_save()
+
+    def _on_widget_name_editing_finished(self):
+        if not self._selected_widget_id:
+            return
+        widget = WidgetManager.get_widget(self.all_configs, self._selected_widget_id)
+        if widget is not None and not self.widget_name_input.text().strip():
+            with block_signals(self.widget_name_input):
+                self.widget_name_input.setText(widget.get("name", "Widget"))
+
+    def _duplicate_selected_widget(self):
+        if not self._selected_widget_id:
+            return
+        copy_entry = WidgetManager.duplicate_widget(
+            self.all_configs,
+            self._selected_widget_id,
+            thumb_dir=self._resolve_widget_thumb_dir(),
+            select=True,
+        )
+        if copy_entry is not None:
+            self._selected_widget_id = copy_entry["id"]
+            self.save_current_launcher_settings()
+            self.config_manager.save_now()
+            self._refresh_widget_library_ui(animate=True)
+
+    def _revert_selected_widget(self):
+        if self._selected_widget_id:
+            self.apply_widget_preset(self._selected_widget_id)
+
+    def _on_widget_remove_requested(self, widget_id: str):
+        if not widget_id:
+            return
+        removed = WidgetManager.remove_widget(
+            self.all_configs,
+            widget_id,
+            thumb_dir=self._resolve_widget_thumb_dir(),
+        )
+        if not removed:
+            return
+        if self._selected_widget_id == widget_id:
+            self._selected_widget_id = ""
+            self._loaded_widget_ignore_keys = set()
+            self._widget_is_dirty = False
+        self.save_current_launcher_settings()
+        self.config_manager.save_now()
+        self._refresh_widget_library_ui(animate=True)
+
+    def _remove_selected_widget(self):
+        if self._selected_widget_id:
+            self._on_widget_remove_requested(self._selected_widget_id)
+
     def _on_avatar_swatch_selected(self, hex_color: str):
         self.avatar_color_input.setText(hex_color)
         self.avatar_color_swatches.set_active_color(hex_color)
@@ -4125,6 +5123,8 @@ class Launcher(QWidget):
             "selected_avatar_id": self._selected_avatar_id,
             "avatars": AvatarManager.get_avatars(self.all_configs),
             "sync_avatar_to_active_widget": self.check_sync_avatar_live.isChecked(),
+            "widget_presets": WidgetManager.get_widgets(self.all_configs),
+            "selected_widget_id": self._selected_widget_id,
             "use_avatar": self.btn_preview_avatar.isChecked(),
             "avatar_zoom": self.avatar_zoom_slider.value(),
             "avatar_pan_x": self.avatar_pan_x_slider.value(),
@@ -4151,6 +5151,7 @@ class Launcher(QWidget):
             "minimize_to_tray": self.check_minimize_to_tray.isChecked(),
             "sidebar_collapsed": self._sidebar_collapsed,
             "snap_to_edges": self.check_snap_edges.isChecked(),
+            "keep_within_screen": self.check_keep_within_screen.isChecked(),
             "keep_camera_on_avatar": self.check_keep_cam_avatar.isChecked(),
             "hotkey_focus_only": self.check_hotkey_focus_only.isChecked(),
             "auto_start_camera": self.check_auto_start.isChecked(),
@@ -4196,6 +5197,7 @@ class Launcher(QWidget):
             mode_updates=mode_updates,
         )
         self.all_configs = self.config_manager.configs
+        self._update_widget_dirty_state()
 
     def _sync_open_pips(self):
         if not self.active_pips:
@@ -5049,6 +6051,7 @@ class Launcher(QWidget):
 
         self._update_avatar_border_controls()
         self._refresh_avatar_gallery()
+        self._update_widget_dirty_state()
         self._sync_live_preview_chrome()
         self.restart_preview()
 
@@ -5112,6 +6115,8 @@ class Launcher(QWidget):
         pos_x, pos_y = get_valid_window_pos(
             own_cfg.get("x"), own_cfg.get("y"), w, h
         )
+        if self.check_keep_within_screen.isChecked():
+            pos_x, pos_y = clamp_rect_to_screens(pos_x, pos_y, w, h)
 
         mic_data = self.mic_combo.currentData()
         av_border_mode = self._current_avatar_border_mode()
@@ -5201,6 +6206,7 @@ class Launcher(QWidget):
             virtual_bg_chroma_tolerance=self.vbg_chroma_tol_slider.value(),
             mirror_video=self.check_mirror.isChecked(),
             snap_to_edges=self.check_snap_edges.isChecked(),
+            keep_within_screen=self.check_keep_within_screen.isChecked(),
             click_through=False,
             keep_camera_on_avatar=self.check_keep_cam_avatar.isChecked(),
             hotkey_focus_only=self.check_hotkey_focus_only.isChecked(),
