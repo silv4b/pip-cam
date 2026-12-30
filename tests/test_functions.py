@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import utils.functions as uf
 
@@ -169,6 +169,59 @@ class TestEnvironmentAndLogger:
         assert cx < 999999 and cy < 999999
         assert uf.is_rect_visible_on_screens(cx, cy, 300, 300) is True
         assert uf.is_rect_visible_on_screens(999999, 999999, 100, 100) is False
+
+    def test_clamp_rect_to_screens_single_and_multi_monitor(self, qtbot):
+        """Valida clamp dentro da área útil (respeitando barra de tarefas) e multi-monitor."""
+        from PyQt6.QtCore import QRect
+
+        primary = MagicMock()
+        primary.geometry.return_value = QRect(0, 0, 1920, 1080)
+        primary.availableGeometry.return_value = QRect(0, 0, 1920, 1040)
+
+        left = MagicMock()
+        left.geometry.return_value = QRect(-1920, 0, 1920, 1080)
+        left.availableGeometry.return_value = QRect(-1920, 0, 1920, 1040)
+
+        # Dentro da tela: mantém posição
+        assert uf.clamp_rect_to_screens(200, 200, 300, 300, screens=[primary]) == (
+            200,
+            200,
+        )
+        # Sai pela esquerda / topo
+        assert uf.clamp_rect_to_screens(-120, -80, 300, 300, screens=[primary]) == (
+            0,
+            0,
+        )
+        # Sai pela direita / invade barra de tarefas inferior (1040)
+        assert uf.clamp_rect_to_screens(1800, 850, 300, 300, screens=[primary]) == (
+            1620,
+            740,
+        )
+
+        # Multi-monitor: saindo pela borda externa esquerda do monitor à esquerda
+        screens = [left, primary]
+        assert uf.clamp_rect_to_screens(-2050, 200, 300, 300, screens=screens) == (
+            -1920,
+            200,
+        )
+        # Totalmente fora à esquerda -> puxa para borda esquerda do monitor mais próximo
+        assert uf.clamp_rect_to_screens(-2600, 200, 300, 300, screens=screens) == (
+            -1920,
+            200,
+        )
+        # Totalmente fora à direita -> puxa para borda direita do monitor primário
+        assert uf.clamp_rect_to_screens(2500, 200, 300, 300, screens=screens) == (
+            1620,
+            200,
+        )
+
+        # Widget maior que a tela -> ancora em (geo.x, geo.y)
+        assert uf.clamp_rect_to_screens(-50, -50, 2200, 1200, screens=[primary]) == (
+            0,
+            0,
+        )
+        # Sem monitores -> retorna original
+        assert uf.clamp_rect_to_screens(50, 60, 300, 300, screens=[]) == (50, 60)
 
     def test_setup_logging_creates_log_file_and_returns_logger(self, tmp_path):
         """setup_logging() configura RotatingFileHandler e get_logger() retorna logger filho."""

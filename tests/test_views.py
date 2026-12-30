@@ -534,6 +534,118 @@ class TestPipCameraWidget:
         assert widget.mirror_video is False
         assert widget.zoom == 180
 
+    def test_keep_within_screen_drag_resize_format_and_toggle(self, qtbot, tmp_path):
+        """Valida manter widget dentro da área útil ao arrastar, redimensionar, trocar formato e alternar toggle."""
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtGui import QMouseEvent
+
+        mock_screen = MagicMock()
+        mock_screen.geometry.return_value = QRect(0, 0, 1920, 1080)
+        mock_screen.availableGeometry.return_value = QRect(0, 0, 1920, 1040)
+
+        with patch(
+            "PyQt6.QtGui.QGuiApplication.screens", return_value=[mock_screen]
+        ):
+            widget, _, _ = self._make_widget(
+                qtbot,
+                tmp_path,
+                size_val=300,
+                snap_to_edges=False,
+                keep_within_screen=True,
+            )
+            widget._initializing = False
+
+            # Move parcialmente fora pela direita e por baixo (sobre barra de tarefas)
+            widget.move(1800, 850)
+            widget.old_pos = QPoint(1800, 850)
+            release = QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                QPointF(10, 10),
+                QPointF(1810, 860),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            widget.mouseReleaseEvent(release)
+            assert (widget.x(), widget.y()) == (1620, 740)
+
+            # Aumentar tamanho encostado na borda ajusta posição para não vazar
+            widget.resize_widget(100)
+            assert widget.curr_w == 400 and widget.curr_h == 400
+            assert (widget.x(), widget.y()) == (1520, 640)
+
+            # Trocar para formato vertical (mais alto) ajusta Y para respeitar a barra de tarefas
+            widget.set_format("9:16 (Vertical)")
+            assert widget.x() + widget.curr_w <= 1920
+            assert widget.y() + widget.curr_h <= 1040
+
+            # Desativando toggle permite sair da tela ao arrastar
+            widget.apply_live_settings({"keep_within_screen": False})
+            assert widget.keep_within_screen is False
+            widget.move(-150, 100)
+            widget.old_pos = QPoint(-150, 100)
+            widget.mouseReleaseEvent(release)
+            assert widget.x() == -150
+
+            # Reativando toggle via live settings traz imediatamente para dentro da tela
+            widget.apply_live_settings({"keep_within_screen": True})
+            assert widget.keep_within_screen is True
+            assert widget.x() == 0
+            assert widget.y() == 100
+
+    def test_keep_within_screen_with_snap_animation_and_screen_change(
+        self, qtbot, tmp_path
+    ):
+        """Valida interação clamp + snap magnético, deslize suave e reação a mudança de área útil."""
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtGui import QMouseEvent
+
+        mock_screen = MagicMock()
+        mock_screen.geometry.return_value = QRect(0, 0, 1920, 1080)
+        mock_screen.availableGeometry.return_value = QRect(0, 0, 1920, 1040)
+
+        with patch(
+            "PyQt6.QtGui.QGuiApplication.screens", return_value=[mock_screen]
+        ):
+            widget, _, _ = self._make_widget(
+                qtbot,
+                tmp_path,
+                size_val=300,
+                snap_to_edges=True,
+                keep_within_screen=True,
+            )
+            widget.show()
+            qtbot.wait(20)
+
+            # Solta fora pela direita/base com snap_to_edges=True -> clamp + margem 12px com animação
+            widget.move(1800, 850)
+            widget.old_pos = QPoint(1800, 850)
+            release = QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                QPointF(10, 10),
+                QPointF(1810, 860),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            widget.mouseReleaseEvent(release)
+            # Mesmo durante o deslize, target_pos e o estado persistido já refletem o destino final
+            assert (widget.target_pos.x(), widget.target_pos.y()) == (1608, 728)
+            saved = widget.config_manager.get_mode_config(widget.mode_key)
+            assert (saved["x"], saved["y"]) == (1608, 728)
+            qtbot.wait_until(
+                lambda: (widget.x(), widget.y()) == (1608, 728), timeout=1000
+            )
+
+            # Simula mudança de resolução / barra de tarefas maior -> widget se reposiciona sozinho
+            mock_screen.geometry.return_value = QRect(0, 0, 1280, 720)
+            mock_screen.availableGeometry.return_value = QRect(0, 0, 1280, 680)
+            widget._on_screen_geometry_changed()
+            assert (widget.target_pos.x(), widget.target_pos.y()) == (980, 380)
+            qtbot.wait_until(
+                lambda: (widget.x(), widget.y()) == (980, 380), timeout=1000
+            )
+
     def test_avatar_individual_mirror_and_border_settings_in_pip_widget(
         self, qtbot, tmp_path
     ):
@@ -974,14 +1086,18 @@ class TestLauncherView:
             launcher.show()
             qtbot.wait(20)
 
-            assert launcher.pages.count() == 4
+            assert launcher.pages.count() == 5
             assert launcher.nav_avatars.text() == "Avatares"
+            assert launcher.nav_widgets.text() == "Widgets"
 
             launcher._switch_page(launcher.PAGE_AVATARS)
             assert launcher.pages.currentIndex() == launcher.PAGE_AVATARS
             assert launcher.pages._fade_anim is not None
             assert launcher._header_fade_anim is not None
             assert launcher._page_header_widget.graphicsEffect() is not None
+
+            launcher._switch_page(launcher.PAGE_WIDGETS)
+            assert launcher.pages.currentIndex() == launcher.PAGE_WIDGETS
 
             # Troca rápida antes de concluir o fade anterior não deixa effect preso
             launcher._switch_page(launcher.PAGE_APPEARANCE)
