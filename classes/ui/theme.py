@@ -277,6 +277,30 @@ def get_app_stylesheet() -> str:
         color: {c["text_muted"]};
         border: 1px solid rgba(255, 255, 255, 0.04);
     }}
+    QLineEdit#ValueBadge {{
+        background-color: {c["bg_input"]};
+        color: {c["text_primary"]};
+        border: 1px solid {c["border_subtle"]};
+        border-radius: 6px;
+        padding: 2px 4px;
+        min-height: 0px;
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    QLineEdit#ValueBadge:hover {{
+        background-color: {c["bg_input_hover"]};
+        border: 1px solid {c["border_strong"]};
+    }}
+    QLineEdit#ValueBadge:focus {{
+        background-color: {c["bg_input_hover"]};
+        border: 1px solid {c["accent"]};
+    }}
+    QLineEdit#ValueBadge:disabled {{
+        background-color: #1A1E2B;
+        color: {c["text_muted"]};
+        border: 1px solid rgba(255, 255, 255, 0.04);
+    }}
     QComboBox::drop-down {{
         subcontrol-origin: padding;
         subcontrol-position: top right;

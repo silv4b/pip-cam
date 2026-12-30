@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import ClassVar
 
 from PyQt6.QtCore import (
@@ -7,6 +8,7 @@ from PyQt6.QtCore import (
     QPointF,
     QPropertyAnimation,
     QRectF,
+    QRegularExpression,
     QSize,
     Qt,
     QTimer,
@@ -14,7 +16,14 @@ from PyQt6.QtCore import (
     pyqtProperty,  # type: ignore[attr-defined]
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen, QPixmap
+from PyQt6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRegularExpressionValidator,
+)
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,6 +34,7 @@ from PyQt6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -327,7 +337,9 @@ class HoverAnimatedButton(QPushButton):
 class SmoothSlider(QSlider):
     """
     Slider horizontal pintado com QPainter + Antialiasing:
-    - Crescimento suave do knob no hover (120ms OutCubic) com halo translúcido
+    - Crescimento suave do knob no hover (150ms OutCubic) com halo translúcido
+    - Deslize fluido sub-pixel do knob e da barra ativa ao clicar, arrastar,
+      editar/scrollar o indicador ou alterar via presets (OutCubic)
     - Padding interno de 11px nas bordas para nunca cortar o círculo em nenhum lado
       (topo, base, mínimo ou máximo)
     - Clique direto em qualquer ponto da trilha para ajuste imediato
@@ -346,15 +358,77 @@ class SmoothSlider(QSlider):
         self._hover_progress = 0.0
         self._dragging = False
         self._visual_value: float | None = None
+        self._visual_pos: float | None = None
         self._active_fade: float | None = None
         self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
         self._hover_anim.setDuration(150)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._value_anim = QPropertyAnimation(self, b"visualPos", self)
+        self._value_anim.setDuration(145)
+        self._value_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._value_anim.finished.connect(self._on_value_anim_finished)
+
+    def _current_visual_value(self) -> float:
+        if self._visual_value is not None:
+            return self._visual_value
+        if self._visual_pos is not None:
+            return self._visual_pos
+        return float(self.value())
+
+    def _get_visual_pos(self) -> float:
+        return self._current_visual_value()
+
+    def _set_visual_pos(self, value: float):
+        self._visual_pos = float(value)
+        self.update()
+
+    visualPos = pyqtProperty(float, fget=_get_visual_pos, fset=_set_visual_pos)
+
+    def _on_value_anim_finished(self):
+        if (
+            not self._dragging
+            and self._visual_pos is not None
+            and abs(self._visual_pos - float(self.value())) < 0.05
+        ):
+            self._visual_pos = None
+            self.update()
+
+    def _animate_visual_pos(
+        self,
+        start_val: float,
+        end_val: float,
+        duration_ms: int = 145,
+    ):
+        self._value_anim.stop()
+        if abs(end_val - start_val) < 1e-3 or not self.isVisible():
+            self._visual_pos = None if not self._dragging else float(end_val)
+            self.update()
+            return
+        self._visual_pos = float(start_val)
+        self._value_anim.setDuration(duration_ms)
+        self._value_anim.setStartValue(float(start_val))
+        self._value_anim.setEndValue(float(end_val))
+        self._value_anim.start()
 
     def set_visual_value(self, value: float | None):
         """Permite renderização sub-pixel (float) durante animações de retorno suave."""
+        self._value_anim.stop()
+        self._visual_pos = None
         self._visual_value = float(value) if value is not None else None
         self.update()
+
+    def setValue(self, a0: int):
+        prev_vis = self._current_visual_value()
+        super().setValue(a0)
+        if self._visual_value is not None:
+            return
+        if self._dragging:
+            return
+        if not self.isVisible() or self.signalsBlocked():
+            self._value_anim.stop()
+            self._visual_pos = None
+            return
+        self._animate_visual_pos(prev_vis, float(self.value()), duration_ms=145)
 
     def set_active_fade(self, value: float | None):
         """Controla o fator [0.0=desabilitado, 1.0=habilitado] para transição sem piscada."""
@@ -395,12 +469,26 @@ class SmoothSlider(QSlider):
         if event.type() == QEvent.Type.EnabledChange:
             if not self.isEnabled():
                 self._hover_anim.stop()
+                self._value_anim.stop()
                 self._hover_progress = 0.0
+                self._visual_pos = None
                 self._dragging = False
                 self.setCursor(Qt.CursorShape.ArrowCursor)
             else:
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.update()
+
+    def hideEvent(self, event):
+        self._value_anim.stop()
+        self._visual_pos = None
+        super().hideEvent(event)
+
+    def _float_value_from_x(self, x: float) -> float:
+        span = max(1.0, float(self.width()) - 2.0 * self._PAD)
+        pos = max(0.0, min(span, float(x) - self._PAD))
+        return float(self.minimum()) + (pos / span) * float(
+            self.maximum() - self.minimum()
+        )
 
     def _value_from_x(self, x: float) -> int:
         span = max(1, round(self.width() - 2 * self._PAD))
@@ -409,10 +497,14 @@ class SmoothSlider(QSlider):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            prev_vis = self._current_visual_value()
             self._visual_value = None
             self._dragging = True
             self.setSliderDown(True)
-            self.setValue(self._value_from_x(event.position().x()))
+            target_float = self._float_value_from_x(event.position().x())
+            target_int = self._value_from_x(event.position().x())
+            super().setValue(target_int)
+            self._animate_visual_pos(prev_vis, target_float, duration_ms=135)
             self._animate_hover(1.0)
             event.accept()
             return
@@ -420,15 +512,25 @@ class SmoothSlider(QSlider):
 
     def mouseMoveEvent(self, event):
         if self._dragging and self.isEnabled():
-            self.setValue(self._value_from_x(event.position().x()))
+            prev_vis = self._current_visual_value()
+            target_float = self._float_value_from_x(event.position().x())
+            target_int = self._value_from_x(event.position().x())
+            super().setValue(target_int)
+            self._animate_visual_pos(prev_vis, target_float, duration_ms=55)
             event.accept()
             return
         super().mouseMoveEvent(event)
 
+    def wheelEvent(self, event):
+        """Ignora scroll no slider para evitar alterações acidentais ao rolar a página."""
+        event.ignore()
+
     def mouseReleaseEvent(self, event):
         if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            prev_vis = self._current_visual_value()
             self._dragging = False
             self.setSliderDown(False)
+            self._animate_visual_pos(prev_vis, float(self.value()), duration_ms=110)
             if not self.rect().contains(event.position().toPoint()):
                 self._animate_hover(0.0)
             self.update()
@@ -449,11 +551,7 @@ class SmoothSlider(QSlider):
         groove_h = 4.0
 
         val_span = max(1, self.maximum() - self.minimum())
-        current_val = (
-            self._visual_value
-            if self._visual_value is not None
-            else float(self.value())
-        )
+        current_val = self._current_visual_value()
         ratio = max(0.0, min(1.0, (current_val - self.minimum()) / val_span))
         kx = track_x0 + ratio * track_w
 
@@ -505,6 +603,180 @@ class SmoothSlider(QSlider):
         painter.setBrush(knob_fill)
         painter.drawEllipse(QPointF(kx, cy), knob_r, knob_r)
         painter.end()
+
+
+class SliderValueBadge(QLineEdit):
+    """
+    Indicador numérico editável e com suporte a scroll ao lado de um SmoothSlider:
+    - Scroll do mouse sobre o badge ajusta o slider passo a passo sem rolar a página
+    - Clique/edição manual valida a entrada, aplica clamp ao intervalo do slider e reformata
+    - Mantém interface .text() / .setText() compatível com QLabel
+    """
+
+    def __init__(
+        self,
+        initial_text: str = "",
+        *,
+        slider: QSlider | None = None,
+        scale: float = 1.0,
+        allow_float: bool = False,
+        formatter: Callable[[int], str] | None = None,
+        parent=None,
+    ):
+        super().__init__(initial_text, parent)
+        self.setObjectName("ValueBadge")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFixedWidth(56)
+        self.setFixedHeight(24)
+        self.setToolTip("Clique para editar ou use o scroll para ajustar")
+
+        self._slider: QSlider | None = None
+        self._scale: float = max(1e-6, float(scale))
+        self._allow_float: bool = bool(allow_float)
+        self._formatter: Callable[[int], str] | None = formatter
+        self._editing: bool = False
+        self._last_display_text: str = initial_text
+        self._escaping: bool = False
+
+        self.returnPressed.connect(self._on_return_pressed)
+
+        if slider is not None:
+            self.bind_slider(
+                slider,
+                scale=scale,
+                allow_float=allow_float,
+                formatter=formatter,
+            )
+
+    def bind_slider(
+        self,
+        slider: QSlider,
+        *,
+        scale: float = 1.0,
+        allow_float: bool = False,
+        formatter: Callable[[int], str] | None = None,
+    ):
+        """Associa o indicador ao slider e configura o validador de entrada."""
+        self._slider = slider
+        self._scale = max(1e-6, float(scale))
+        self._allow_float = bool(allow_float)
+        if formatter is not None:
+            self._formatter = formatter
+
+        allow_neg = slider.minimum() < 0
+        if self._allow_float:
+            pattern = (
+                r"^[+-]?\d*([.,]\d{0,2})?$" if allow_neg else r"^\d*([.,]\d{0,2})?$"
+            )
+        else:
+            pattern = r"^[+-]?\d*$" if allow_neg else r"^\d*$"
+        self.setValidator(
+            QRegularExpressionValidator(QRegularExpression(pattern), self)
+        )
+
+    def _raw_edit_text(self) -> str:
+        if self._slider is None:
+            return self.text()
+        val = self._slider.value()
+        if self._allow_float and self._scale != 1.0:
+            return f"{val / self._scale:.1f}"
+        return str(val)
+
+    def _formatted_text_for(self, value: int) -> str:
+        if self._formatter is not None:
+            return self._formatter(int(value))
+        return self._last_display_text or str(int(value))
+
+    def setText(self, a0: str | None):
+        text = "" if a0 is None else str(a0)
+        self._last_display_text = text
+        if not self._editing:
+            super().setText(text)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if self._slider is not None and self.isEnabled():
+            self._editing = True
+            self._escaping = False
+            super().setText(self._raw_edit_text())
+            QTimer.singleShot(0, self.selectAll)
+
+    def focusOutEvent(self, event):
+        if self._editing:
+            if self._escaping:
+                self._escaping = False
+                self._editing = False
+                super().setText(
+                    self._formatted_text_for(self._slider.value())
+                    if self._slider is not None
+                    else self._last_display_text
+                )
+            else:
+                self._commit_edit()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self._editing:
+            self._escaping = True
+            self.clearFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _on_return_pressed(self):
+        if self._editing:
+            self._commit_edit()
+            self.clearFocus()
+
+    def _commit_edit(self):
+        self._editing = False
+        if self._slider is None:
+            return
+        raw = super().text().strip().replace(",", ".")
+        for suffix in ("px", "°", "%", "x", "X"):
+            if raw.endswith(suffix):
+                raw = raw[: -len(suffix)].strip()
+        try:
+            parsed_num = float(raw)
+            target_val = round(parsed_num * self._scale)
+            clamped = max(
+                self._slider.minimum(),
+                min(self._slider.maximum(), int(target_val)),
+            )
+        except (ValueError, TypeError):
+            clamped = self._slider.value()
+
+        if clamped != self._slider.value():
+            self._slider.setValue(clamped)
+        super().setText(self._formatted_text_for(self._slider.value()))
+
+    def wheelEvent(self, event):
+        """Ajusta o slider passo a passo ao rolar o mouse sobre o indicador."""
+        if (
+            self._slider is None
+            or not self.isEnabled()
+            or not self._slider.isEnabled()
+        ):
+            event.ignore()
+            return
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            event.ignore()
+            return
+        step = max(1, int(self._slider.singleStep()))
+        direction = 1 if delta_y > 0 else -1
+        new_val = max(
+            self._slider.minimum(),
+            min(self._slider.maximum(), self._slider.value() + direction * step),
+        )
+        if new_val != self._slider.value():
+            self._slider.setValue(new_val)
+        if self._editing:
+            super().setText(self._raw_edit_text())
+            self.selectAll()
+        else:
+            super().setText(self._formatted_text_for(self._slider.value()))
+        event.accept()
 
 
 class ToggleSwitch(QCheckBox):
