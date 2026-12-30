@@ -4,7 +4,7 @@
 
 ![License](https://img.shields.io/github/license/silv4b/pip-cam)
 ![Release](https://img.shields.io/github/v/release/silv4b/pip-cam)
-![Tests](https://img.shields.io/badge/tests-260%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-287%20passing-brightgreen)
 ![Coverage](https://img.shields.io/badge/coverage-91%25-brightgreen)
 ![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat&logo=python&logoColor=white)
@@ -39,20 +39,22 @@ O aplicativo opera em dois modos:
 
 ## Funcionalidades
 
-### Formas Geométricas
+### Formas Geométricas e Máscaras
 
 - **Círculo**: Máscara circular com borda com anti-aliasing
 - **Quadrado (1:1)**: Retângulo com cantos arredondados em proporção 1:1
+- **Squircle**: Superelipse suave estilo macOS/iOS
+- **Hexágono**: Hexágono regular com vértices levemente arredondados
 - **Retângulo (4:3)**: Proporção clássica 4:3 com cantos arredondados
 - **Widescreen (16:9)**: Proporção panorâmica 16:9 com cantos arredondados
 - **Vertical (9:16)**: Proporção vertical 9:16 ideal para shorts/reels
+- **Máscara Personalizada**: Importe qualquer imagem PNG/WebP com canal alpha como molde do widget
 
 ### Interface Studio Dark, Aparência e Pré-visualização Viva
 
-- Design escuro moderno com barra lateral recolhível, ícones vetoriais SVG, switches animados, sliders com hover fluido, rolagem inercial suave e diálogos de aviso/confirmação estilizados (`ModernMessageDialog`)
 - **Presets de estilo em 1 clique** (*Reunião*, *Streamer*, *Discord* e *Minimalista*)
-- **Borda customizável:** estilos *Sólida* e *Gradiente* (2 cores + ângulo 0°–360°), além de cores configuráveis (*Cor em Silêncio* / *Cor ao Falar*) e *Brilho externo ao falar (Glow)* no modo *Sinalizador de Áudio*
-- **Overlay e efeitos:** *Cantos Arredondados* (`0–60px`), *Sombra projetada*, *Opacidade do Widget* (`30–100%`), *Opacidade no Click-Through* (`20–100%`) e *Badge visual de microfone mudo*
+- **Borda customizável:** estilos *Sólida* e *Gradiente* (2 cores + ângulo 0°–360° + rotação animada configurável), além de cores configuráveis (*Cor em Silêncio* / *Cor ao Falar*), *Brilho externo ao falar (Glow)* e *Pulso proporcional ao volume* no modo *Sinalizador de Áudio*
+- **Overlay e efeitos:** *Cantos Arredondados* (`0–60px`), *Sombra projetada*, *Opacidade do Widget* (`30–100%`), *Opacidade no Click-Through* (`20–100%`), *Rótulo / Lower-Third* (nome + cargo/@handle na base do widget) e *Badge visual de microfone mudo*
 - Pré-visualização interativa em escala real (limitada ao espaço disponível do palco) com barra de controles flutuante responsiva (ativada ao passar o mouse sobre o widget live) e seletor rápido de avatar
 - Redefinição animada do enquadramento (Zoom, Alinhamento Y e X retornando suavemente ao padrão) e reset de fábrica com reinício automático do aplicativo
 - Cross-fade 100% opaco ao alternar entre Câmera e Avatar e fade-in/fade-out ao iniciar e encerrar o widget
@@ -60,6 +62,10 @@ O aplicativo opera em dois modos:
 
 ### Ajustes de Imagem e Fundo Virtual da Webcam
 
+- **Auto-enquadramento facial (Auto-Framing):** rastreamento leve de rosto (OpenCV) ajustando o enquadramento automaticamente com suavização
+- **Rotação da câmera (`0° / 90° / 180° / 270°`):** ideal para celular como webcam ou câmeras verticais
+- **Congelar câmera / Modo "Volto já" (`Alt + P`):** congela o último frame ou exibe overlay *"Volto já"* com desfoque sem encerrar a câmera
+- **Ocultar da captura de tela (`WDA_EXCLUDEFROMCAPTURE`):** impede que o widget apareça em gravações e compartilhamentos no Windows 10/11
 - **Ajustes rápidos em tempo real (OpenCV):** sliders de *Brilho*, *Contraste*, *Saturação* e filtros (*Natural*, *Preto e Branco*, *Quente*, *Frio* e *Vinheta*) com botão de redefinição
 - **Fundo Virtual da Webcam:** substitui ou desfoca o fundo real da câmera nos modos *Desfoque (Blur)*, *Cor Sólida*, *Gradiente* e *Imagem personalizada*
   - **IA leve offline (sem tela verde):** segmentação em tempo real via `onnxruntime` usando o modelo embarcado `assets/models/selfie_segmentation.onnx` (*OpenCV Zoo PP-HumanSeg*, com suavização temporal e fallback automático para `cv2.dnn`)
@@ -69,7 +75,9 @@ O aplicativo opera em dois modos:
 
 - Captura de vídeo assíncrona em thread dedicada (`CameraWorker`) com descarte de frames sob pressão, reconexão automática e retomada instantânea Avatar → Câmera
 - Análise de áudio compartilhada (`SharedAudioManager`) com VU meter animado em 60 FPS e marcador de Noise Gate
-- Encaixe magnético nas bordas do monitor e opção **Manter dentro da tela** (respeitando a barra de tarefas ao mover, redimensionar ou trocar de formato, com deslize suave e suporte a múltiplos monitores/coordenadas negativas)
+- Encaixe magnético nas bordas do monitor, **Teleporte entre os 4 cantos** (`Alt + Q` ou menu de contexto) e opção **Manter dentro da tela** (respeitando a barra de tarefas ao mover, redimensionar ou trocar de formato, com deslize suave e suporte a múltiplos monitores/coordenadas negativas)
+- **Biblioteca de Widgets** acessível direto no Launcher, no menu de contexto do widget, no System Tray e via atalho global (`Alt + W`)
+- **Verificador de atualizações** integrado ao GitHub Releases (silencioso ao iniciar e manual em *Sistema*)
 - Modo **Click-Through** (`Alt + L`) para deixar cliques passarem através do widget
 - Atalhos globais customizáveis via diálogo próprio usando `RegisterHotKey` nativo do Windows (com fallback automático em outras plataformas)
 - Logs rotativos salvos em `%APPDATA%/PiP_Cam/logs/pipcam.log`
@@ -82,7 +90,8 @@ O aplicativo opera em dois modos:
 
 ### Biblioteca e Modo Avatar
 
-- Alterna entre feed de câmera ao vivo e fotos de perfil estáticas da sua biblioteca (PNG, JPG, JPEG e WebP), com importação múltipla e suporte a arrastar-e-soltar
+- Alterna entre feed de câmera ao vivo e fotos/animações da sua biblioteca (PNG, JPG, JPEG, WebP e **GIF/WebP animado**), com importação múltipla e suporte a arrastar-e-soltar
+- **Modo PNGTuber:** configure uma imagem secundária (*Imagem ao Falar*) e ative o *Pulo suave ao falar* para reagir automaticamente à sua voz via microfone
 - Configuração individual por avatar: nome, formato, tamanho base, zoom, pan X/Y, espelhamento horizontal e borda própria (ou herdando a aba *Aparência*)
 - **Fundo para avatares transparentes (PNG/WebP):** modos *Transparente*, *Cor Sólida*, *Gradiente* e *Imagem*, configurável globalmente em *Aparência* ou individualmente por avatar
 - Sincronização ao vivo opcional com o widget flutuante aberto e troca rápida pelo dropdown da pré-visualização
@@ -121,7 +130,7 @@ O aplicativo opera em dois modos:
 ### System Tray (Bandeja do Sistema)
 
 - Minimiza o Launcher para a bandeja ao iniciar a câmera ou fechar a janela com widgets ativos
-- Menu de contexto com ações "Abrir Setup" e "Sair"
+- Menu de contexto com ações rápidas (*Abrir Setup*, *Mostrar/Ocultar*, *Modo Avatar*, *Mutar*, *Click-Through*, *Widgets Salvos*, *Fechar Câmera(s)* e *Sair*)
 - Clique simples no ícone restaura a janela de configuração
 - Opção "Minimizar para a bandeja" ativada por padrão
 
@@ -140,12 +149,15 @@ pip-cam/
 ├── inno-setup-action.iss        # Script para gerar instalador Windows
 ├── classes/
 │   ├── core/                    # Camada de lógica de negócio
-│   │   ├── avatar_manager.py    # Biblioteca de avatares, perfis individuais e importação de fundos
+│   │   ├── avatar_manager.py    # Biblioteca de avatares, PNGTuber, fundos e máscaras
 │   │   ├── background_processor.py # Fundo virtual da webcam (IA ONNX offline + Chroma Key)
 │   │   ├── camera_worker.py     # Captura assíncrona de vídeo em QThread
 │   │   ├── config_manager.py    # Singleton de configuração com I/O atômico e debounced
 │   │   ├── device_manager.py    # Enumeração de câmera/microfone em passada única
+│   │   ├── face_tracker.py      # Auto-enquadramento facial leve (OpenCV + EMA)
+│   │   ├── update_checker.py    # Verificador assíncrono de releases no GitHub
 │   │   ├── video_processor.py   # Processamento de frames, filtros, máscaras, efeitos e cross-fade
+│   │   ├── widget_manager.py    # Biblioteca de Widgets salvos (snapshots, presets e miniaturas)
 │   │   ├── audio_analyzer.py    # Análise de RMS em tempo real e pool compartilhado
 │   │   └── hotkey_manager.py    # Atalhos globais (Win32 RegisterHotKey + fallback)
 │   ├── views/                   # Widgets principais de UI
@@ -155,7 +167,8 @@ pip-cam/
 │   │   ├── theme.py             # Tokens semânticos, QSS global e Dark Titlebar Win10/11
 │   │   ├── icons.py             # Biblioteca de ícones vetoriais SVG HiDPI
 │   │   ├── avatar_widgets.py    # Galeria responsiva de avatares com miniaturas e drag-and-drop
-│   │   ├── modern_widgets.py    # Sliders, switches, VU meter, combos, diálogos e preview vivo
+│   │   ├── widget_library_widgets.py # Galeria e diálogos da Biblioteca de Widgets
+│   │   ├── modern_widgets.py    # Sliders fluidos, badges editáveis, switches, VU meter, combos e preview vivo
 │   │   ├── floating_toolbar.py  # Botões responsivos de controle do overlay
 │   │   ├── hotkey_dialog.py     # Gravador e editor de atalhos globais
 │   │   ├── filter_dialogs.py    # Diálogos de filtragem de dispositivos
@@ -214,10 +227,13 @@ Os atalhos padrão abaixo podem ser **personalizados ou desativados** diretament
 | `Alt + C` | Navegar pelas câmeras disponíveis                                    |
 | `Alt + M` | Alternar mute do microfone                                           |
 | `Alt + A` | Alternar modo avatar (câmera ↔ foto de perfil com cross-fade)        |
-| `Alt + F` | Navegar pelas formas geométricas (Círculo → 1:1 → 4:3 → 16:9 → 9:16) |
+| `Alt + F` | Navegar pelas formas geométricas (Círculo → 1:1 → Squircle → Hexágono → 4:3 → 16:9 → 9:16) |
 | `Alt + D` | Alternar modo da borda (Cor Sólida ↔ Reativo ao Áudio)               |
 | `Alt + B` | Exibir/Ocultar borda                                                 |
 | `Alt + L` | Alternar modo Click-Through (cliques atravessam o widget)            |
+| `Alt + W` | Alternar para o próximo Widget salvo na Biblioteca                   |
+| `Alt + Q` | Mover suavemente o widget para o próximo canto da tela               |
+| `Alt + P` | Congelar câmera / alternar modo "Volto já" (BRB)                     |
 | `Alt + +` | Aumentar tamanho do widget (+20px)                                   |
 | `Alt + -` | Diminuir tamanho do widget (-20px)                                   |
 | `Esc`     | Fechar widget e retornar ao launcher                                 |
@@ -357,10 +373,9 @@ O aplicativo migra automaticamente arquivos de configuração legados de:
 1. **Inicie o aplicativo**: Execute `main.py` ou `pipcamwin.exe`
 2. **Configure no Launcher**:
    - Selecione uma câmera no dropdown
-   - Escolha o formato geométrico (Círculo, 1:1, 4:3, 16:9 ou 9:16)
-   - Ajuste a largura inicial (120-2000px)
-   - Defina o nível de zoom (1.0x-5.0x)
-   - Configure o alinhamento Pan (eixos X e Y)
+   - Escolha o formato geométrico (Círculo, 1:1, Squircle, Hexágono, 4:3, 16:9, 9:16 ou Máscara Personalizada)
+   - Ajuste a largura inicial (120-2000px), zoom (1.0x-5.0x), pan X/Y, rotação e Auto-enquadramento
+   - Salve seus setups favoritos na **Biblioteca de Widgets** para alternar em 1 clique ou com `Alt + W`
    - Escolha o comportamento da borda (Cor Sólida ou Reativo ao Áudio)
    - Ajuste a sensibilidade do áudio para o modo reativo
    - Defina se o áudio deve iniciar mutado ou se a borda ficará oculta
